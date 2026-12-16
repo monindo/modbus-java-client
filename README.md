@@ -36,6 +36,26 @@ ASCII:** 88 of 88 checks pass. See the [compatibility matrix](docs/modbus/compat
 - To use a serial port of the computer, add [modbus-java-serial](https://github.com/monindo/modbus-java-serial) or
   write your own serial channel.
 
+## Add the dependency
+
+Maven Central has the library. Add it to the `pom.xml` of your project:
+
+```xml
+<dependency>
+    <groupId>com.monindo.protocol</groupId>
+    <artifactId>modbus-client</artifactId>
+    <version>0.1.1</version>
+</dependency>
+```
+
+With Gradle:
+
+```kotlin
+implementation("com.monindo.protocol:modbus-client:0.1.1")
+```
+
+The client brings modbus-common with it.
+
 ## Quick start
 
 Build and install the libraries (see [Build](#build)). Then add `com.monindo.protocol:modbus-client` to your project.
@@ -76,8 +96,8 @@ See the [compatibility matrix](docs/modbus/compatibility.md).
 
 ## Build
 
-You need JDK 21 or later and Maven 3.9 or later. Clone the repositories side by side, then install them in this
-order:
+To build the library from the sources, you need JDK 21 or later and Maven 3.9 or later. Clone the repositories side
+by side, then install them in this order:
 
 ```bash
 git clone https://github.com/monindo/modbus-java-common.git

@@ -4,11 +4,12 @@
 
     <groupId>com.monindo.protocol</groupId>
     <artifactId>modbus-client</artifactId>
-    <version>0.1.0</version>
+    <version>0.1.1</version>
     <packaging>jar</packaging>
 
     <name>modbus-client</name>
     <description>Modbus client library for Java (JDK only; depends only on modbus-common).</description>
+    <url>https://github.com/monindo/modbus-java-client</url>
 
     <licenses>
         <license>
@@ -18,11 +19,19 @@
         </license>
     </licenses>
 
+    <developers>
+        <developer>
+            <name>Monindo</name>
+            <email>dev@monindo.com</email>
+            <organization>Monindo</organization>
+        </developer>
+    </developers>
+
     <scm>
         <connection>scm:git:https://github.com/monindo/modbus-java-client.git</connection>
         <developerConnection>scm:git:https://github.com/monindo/modbus-java-client.git</developerConnection>
         <url>https://github.com/monindo/modbus-java-client</url>
-        <tag>v0.1.0</tag>
+        <tag>v0.1.1</tag>
     </scm>
 
     <properties>
@@ -31,14 +40,14 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <!-- Reproducible builds: fixed entry timestamps in the JAR. -->
-        <project.build.outputTimestamp>2026-12-16T08:02:10Z</project.build.outputTimestamp>
+        <project.build.outputTimestamp>2026-12-16T15:49:11Z</project.build.outputTimestamp>
 
         <!-- Knowledge base used by the KB-backed tests (internal/modbus/knowledge-base-consumption.md). -->
         <modbus.kb.dir>${project.basedir}/../modbus-specs/knowledge-base</modbus.kb.dir>
         <modbus.kb.optional>false</modbus.kb.optional>
 
         <!-- Sibling modules (build order: common, client, server, serial). -->
-        <modbus-common.version>0.1.0</modbus-common.version>
+        <modbus-common.version>0.1.1</modbus-common.version>
         <!-- Test dependencies (test scope only). -->
         <junit.version>6.0.3</junit.version>
         <assertj.version>3.27.7</assertj.version>
