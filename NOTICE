@@ -1,0 +1,15 @@
+modbus-java-client (com.monindo.protocol:modbus-client)
+Copyright (C) 2026 Arnaud Rolly
+Licensed under the GNU Affero General Public License, version 3 only (see LICENSE).
+
+This repository contains no third-party code.
+
+The tests use the test helpers of the modbus-java-common test-jar. The library jar contains no test code or test
+data.
+
+MODBUS is a registered trademark of Schneider Electric USA, Inc., used under licence by the Modbus Organization, Inc.
+This project is not affiliated with or endorsed by them. No text of a Modbus or SEMI standard is reproduced in this
+repository.
+
+The test dependencies (JUnit, AssertJ, jqwik) and the build plugins keep their own licences. They are not part of
+the library jar.

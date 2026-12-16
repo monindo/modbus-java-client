@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SpotBugs + FindSecBugs exclusions. Every entry names its classes and bug pattern and says why it is safe.
+  Adding, widening or removing an entry is an approval gate (see AGENTS.md).
+-->
+<FindBugsFilter>
+    <!-- Plain Modbus has no encryption by design. The TLS transport is the separate, secure option. -->
+    <Match>
+        <Class name="com.monindo.protocol.modbus.client.TcpLink"/>
+        <Bug pattern="UNENCRYPTED_SOCKET"/>
+    </Match>
+</FindBugsFilter>
