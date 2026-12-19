@@ -31,6 +31,9 @@ Open an issue in the GitHub repository. For a bug, give:
 3. The device or software at the other end, and a packet capture if you have one. Remove addresses, keys and process
    data of your site.
 
+For a frame that the client refuses, an anomaly report is better than a capture. Read
+[Report a protocol anomaly](docs/modbus/report-a-protocol-anomaly.md).
+
 For a vulnerability, do not open an issue. Read [SECURITY.md](SECURITY.md).
 
 ## Code contributions

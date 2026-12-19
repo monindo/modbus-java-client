@@ -1,7 +1,9 @@
 package com.monindo.protocol.modbus.client;
 
 import com.monindo.protocol.modbus.DecodeException;
+import com.monindo.protocol.modbus.DeviceIdentification;
 import com.monindo.protocol.modbus.DiagnosticEvent;
+import com.monindo.protocol.modbus.ExceptionCode;
 import com.monindo.protocol.modbus.ModbusConnectionException;
 import com.monindo.protocol.modbus.ModbusException;
 import com.monindo.protocol.modbus.ModbusExceptionResponse;
@@ -13,8 +15,11 @@ import com.monindo.protocol.modbus.codec.ModbusRequest;
 import com.monindo.protocol.modbus.codec.ModbusResponse;
 import com.monindo.protocol.modbus.codec.Padding;
 import com.monindo.protocol.modbus.codec.PduCodec;
+import com.monindo.protocol.modbus.transport.AnomalyReports;
 import com.monindo.protocol.modbus.transport.Events;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -24,6 +29,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Function;
 
 /** The life of requests: bounds, time limits, retries of reads and completion on the callback executor. */
@@ -42,12 +48,21 @@ final class Core {
     private final ScheduledExecutorService scheduler;
     private final Executor callbacks;
     private final Set<Pending<?>> live = ConcurrentHashMap.newKeySet();
+    /** For anomaly reports: {@code tcp}, {@code tls}, {@code rtu} or {@code ascii}. */
+    private final String transport;
+    /** For anomaly reports: the peer, with a documentation address in place of the real one. */
+    private final String address;
+    /** For anomaly reports: the basic device identification that the application read, by unit id. */
+    private final AtomicReferenceArray<AnomalyReports.PeerIdentity> identities = new AtomicReferenceArray<>(256);
     private volatile Link link;
     private volatile boolean closed;
 
     Core(Events events, int maxPending, Duration requestTimeout, int readRetries, ScheduledExecutorService scheduler,
-            Executor callbacks, Set<ClientTolerance> tolerances) {
+            Executor callbacks, Set<ClientTolerance> tolerances, String transport, String address) {
         this.tolerances = tolerances;
+        this.transport = transport;
+        this.address = address;
+        events.anomalyIdentities(identities::get);
         this.events = events;
         this.slots = new Semaphore(maxPending);
         this.maxUnfinished = maxPending + CALLBACK_HEADROOM;
@@ -131,14 +146,21 @@ final class Core {
                 events.tolerated("", "bytes after the end of the response", ClientTolerance.TRAILING_BYTES);
                 used = trimmed;
             }
-            Replies.Verdict verdict = Replies.check(pending.request,
-                    PduCodec.decodeResponse(used, pending.request.functionCode()), tolerances);
+            byte[] decoded = used;
+            Replies.Verdict verdict = Replies.check(pending.request, events.decoding(
+                    () -> PduCodec.decodeResponse(decoded, pending.request.functionCode()), "",
+                    e -> evidence(AnomalyReports.Stage.PDU, pending, null, AnomalyReports.libraryFrames(e),
+                            response(pdu))), tolerances);
             if (verdict.response() == null) {
-                String detail = fault(verdict.tolerance()) + " (function "
-                        + pending.request.functionCode().value() + ")";
-                events.rejected(DiagnosticEvent.Type.UNEXPECTED_REPLY, "", detail, verdict.tolerance());
+                String detail = events.anomaly(DiagnosticEvent.Type.UNEXPECTED_REPLY, "",
+                        fault(verdict.tolerance()) + " (function " + pending.request.functionCode().value() + ")",
+                        verdict.tolerance(), () -> evidence(AnomalyReports.Stage.EXCHANGE, pending, null, List.of(),
+                                response(pdu)));
                 fail(pending, new ModbusProtocolException(detail + " " + Events.hint(verdict.tolerance())));
                 return false;
+            }
+            if (verdict.response() instanceof ModbusResponse.ReadDeviceIdentification read) {
+                remember(pending.unit, read.identification());
             }
             if (verdict.tolerance() != null) {
                 events.tolerated("", "response to function " + pending.request.functionCode().value(),
@@ -156,20 +178,70 @@ final class Core {
             return true;
         } catch (DecodeException e) {
             if (paddingIsTheFault(pending, pdu)) {
-                events.rejected(DiagnosticEvent.Type.MALFORMED_FRAME, "", "bytes after the end of the response",
-                        ClientTolerance.TRAILING_BYTES);
-                fail(pending, DecodeException.of(e.reason(), "bytes after the end of the response "
+                String detail = events.anomaly(DiagnosticEvent.Type.MALFORMED_FRAME, "",
+                        "bytes after the end of the response", ClientTolerance.TRAILING_BYTES,
+                        () -> evidence(AnomalyReports.Stage.PDU, pending, DecodeException.Reason.TRAILING_BYTES,
+                                List.of(), response(pdu)));
+                fail(pending, DecodeException.of(e.reason(), detail + " "
                         + Events.hint(ClientTolerance.TRAILING_BYTES), pdu));
             } else {
-                events.emit(DiagnosticEvent.Type.MALFORMED_FRAME, "", e.getMessage());
-                fail(pending, e);
+                String detail = events.anomaly(DiagnosticEvent.Type.MALFORMED_FRAME, "", e.getMessage(), null,
+                        () -> evidence(AnomalyReports.Stage.PDU, pending, e.reason(), List.of(), response(pdu)));
+                fail(pending, withReport(e, detail, pdu));
             }
             return false;
         } catch (ModbusProtocolException e) {
-            events.emit(DiagnosticEvent.Type.UNEXPECTED_REPLY, "", e.getMessage());
-            fail(pending, e);
+            String detail = events.anomaly(DiagnosticEvent.Type.UNEXPECTED_REPLY, "", e.getMessage(), null,
+                    () -> evidence(AnomalyReports.Stage.EXCHANGE, pending, null, List.of(), response(pdu)));
+            fail(pending, detail.equals(e.getMessage()) ? e : new ModbusProtocolException(detail));
             return false;
         }
+    }
+
+    /** A received PDU, as a frame of an anomaly report. */
+    private static AnomalyReports.Frame response(byte[] pdu) {
+        return new AnomalyReports.Frame(true, false, pdu);
+    }
+
+    /**
+     * The evidence of an anomaly in the answer to a request: the request that the client sent, then the frame that
+     * it received.
+     *
+     * @param pending the request, or {@code null} when the frame matches none
+     */
+    AnomalyReports.Evidence evidence(AnomalyReports.Stage stage, Pending<?> pending, DecodeException.Reason reason,
+            List<String> stack, AnomalyReports.Frame received) {
+        return pending == null
+                ? new AnomalyReports.Evidence(stage, transport, address, -1, reason, stack, List.of(received))
+                : new AnomalyReports.Evidence(stage, transport, address, pending.unit.value(), reason, stack,
+                        List.of(new AnomalyReports.Frame(false, false, pending.pdu), received));
+    }
+
+    /** The same decode failure, with the report id that {@code detail} adds to its message. */
+    private static DecodeException withReport(DecodeException e, String detail, byte[] pdu) {
+        String message = e.getMessage();
+        if (detail.equals(message)) {
+            return e;
+        }
+        String fixed = message.substring(e.reason().name().length() + 2, message.lastIndexOf(" ("));
+        return DecodeException.forRequest(e.reason(), e.exceptionCode().map(ExceptionCode::value).orElse(0),
+                fixed + detail.substring(message.length()), pdu);
+    }
+
+    /** Keeps the basic device identification of a unit for anomaly reports, when they are on. */
+    private void remember(UnitId unit, DeviceIdentification identification) {
+        if (!events.anomalyReportsOn()) {
+            return;
+        }
+        String[] texts = new String[3];
+        for (DeviceIdentification.DeviceObject object : identification.objects()) {
+            if (object.id() < texts.length) {
+                byte[] value = object.value().toByteArray();
+                texts[object.id()] = new String(value, 0, Math.min(value.length, 64), StandardCharsets.ISO_8859_1);
+            }
+        }
+        AnomalyReports.PeerIdentity read = new AnomalyReports.PeerIdentity(texts[0], texts[1], texts[2]);
+        identities.accumulateAndGet(unit.value(), read, (old, now) -> old == null ? now : old.merge(now));
     }
 
     /** What is wrong with a response that a tolerance accepts, in words. */

@@ -20,7 +20,7 @@ authority of the server.
 3. Create the client. The default port becomes 802.
 
    ```java
-   ModbusClient client = ModbusClient.tcp("plc.example.org").tls(tls).build();
+   ModbusClient client = ModbusClient.tcp("plc.example.org").tls(tls).anomalyReports(true).build();
    ```
 
 4. Connect.

@@ -8,7 +8,7 @@ builder.
    ```java
    @Bean(destroyMethod = "close")
    ModbusClient plcClient(@Value("${plc.host}") String host) {
-       ModbusClient client = ModbusClient.tcp(host).maxPendingRequests(100).build();
+       ModbusClient client = ModbusClient.tcp(host).maxPendingRequests(100).anomalyReports(true).build();
        client.connect();
        return client;
    }

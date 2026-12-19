@@ -20,7 +20,9 @@ This guide shows how to use RTU or ASCII.
 2. Create the client with the settings of the devices.
 
    ```java
-   ModbusClient client = ModbusClient.serial(line, SerialMode.RTU, SerialSettings.of(19200, Parity.EVEN)).build();
+   ModbusClient client = ModbusClient.serial(line, SerialMode.RTU, SerialSettings.of(19200, Parity.EVEN))
+           .anomalyReports(true)
+           .build();
    ```
 
 3. Connect, then read and write with the address of each slave (1 to 247).

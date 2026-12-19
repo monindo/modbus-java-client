@@ -40,6 +40,7 @@ Each operation returns a `CompletionStage`. It completes exactly once, within th
 | `asciiCharacterTimeout` | 1 s | 1 ms to 1 h |
 | `turnaroundDelay` | 100 ms | 0 to 1 h |
 | `tolerate` | none | see [Tolerances](#tolerances) |
+| `anomalyReports` | off | see [Report a protocol anomaly](report-a-protocol-anomaly.md) |
 | `tls`, `listener`, `callbackExecutor`, `scheduler` | none | |
 
 The request time limit starts when you call the operation, so it includes the time in the queue.

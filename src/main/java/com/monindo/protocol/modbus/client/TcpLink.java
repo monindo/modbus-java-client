@@ -7,6 +7,7 @@ import com.monindo.protocol.modbus.ModbusProtocolException;
 import com.monindo.protocol.modbus.UnitId;
 import com.monindo.protocol.modbus.codec.Mbap;
 import com.monindo.protocol.modbus.tls.ModbusTls;
+import com.monindo.protocol.modbus.transport.AnomalyReports;
 import com.monindo.protocol.modbus.transport.Events;
 import com.monindo.protocol.modbus.transport.MbapStream;
 import java.io.IOException;
@@ -14,6 +15,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -270,13 +272,7 @@ final class TcpLink implements Link {
     private void read(Connection connection) {
         String reason = "closed by the peer";
         try {
-            MbapStream stream = new MbapStream(connection.socket(), Duration.ZERO, receiveTimeout);
-            for (Mbap.Frame frame = stream.next(); frame != null; frame = stream.next()) {
-                received(connection, frame);
-            }
-        } catch (DecodeException e) {
-            core.events.emit(DiagnosticEvent.Type.MALFORMED_FRAME, peer(), e.getMessage());
-            reason = "the stream is out of step";
+            reason = readUnits(connection, new MbapStream(connection.socket(), Duration.ZERO, receiveTimeout));
         } catch (IOException e) {
             reason = e instanceof SSLException ? "TLS failure" : "read failed";
             if (e instanceof SSLException && !closed && current.get() == connection) {
@@ -287,14 +283,35 @@ final class TcpLink implements Link {
         }
     }
 
+    /**
+     * Reads units until the peer closes the connection.
+     *
+     * @return why the connection ends
+     */
+    private String readUnits(Connection connection, MbapStream stream) throws IOException {
+        try {
+            for (Mbap.Frame frame = stream.next(); frame != null; frame = stream.next()) {
+                received(connection, frame);
+            }
+            return "closed by the peer";
+        } catch (DecodeException e) {
+            core.events.anomaly(DiagnosticEvent.Type.MALFORMED_FRAME, peer(), e.getMessage(), null,
+                    () -> core.evidence(AnomalyReports.Stage.MBAP, null, e.reason(), List.of(),
+                            new AnomalyReports.Frame(true, true, stream.header())));
+            return "the stream is out of step";
+        }
+    }
+
     private void received(Connection connection, Mbap.Frame frame) {
         if (frame.header().protocolId() != Mbap.PROTOCOL_ID) {
             if (!core.tolerances.contains(ClientTolerance.PROTOCOL_ID)) {
-                core.events.rejected(DiagnosticEvent.Type.UNEXPECTED_REPLY, peer(), "protocol id is not 0",
-                        ClientTolerance.PROTOCOL_ID);
                 Sent refused = waiting.get(frame.header().transactionId());
-                if (refused != null && refused.connection() == connection) {
-                    refused.pending().discarded = "protocol id is not 0 " + Events.hint(ClientTolerance.PROTOCOL_ID);
+                Pending<?> asked = refused != null && refused.connection() == connection ? refused.pending() : null;
+                String detail = core.events.anomaly(DiagnosticEvent.Type.UNEXPECTED_REPLY, peer(),
+                        "protocol id is not 0", ClientTolerance.PROTOCOL_ID, () -> core.evidence(
+                                AnomalyReports.Stage.MBAP, asked, null, List.of(), AnomalyReports.received(frame)));
+                if (asked != null) {
+                    asked.discarded = detail + " " + Events.hint(ClientTolerance.PROTOCOL_ID);
                 }
                 return;
             }
@@ -312,10 +329,11 @@ final class TcpLink implements Link {
         if (!pending.unit.equals(UnitId.TCP_DIRECT) && !pending.unit.equals(unit)) {
             String detail = "the reply is from unit " + unit.value() + ", not " + pending.unit.value();
             if (!core.tolerances.contains(ClientTolerance.UNIT_ID_MISMATCH)) {
-                core.events.rejected(DiagnosticEvent.Type.UNEXPECTED_REPLY, peer(), detail,
-                        ClientTolerance.UNIT_ID_MISMATCH);
+                String shown = core.events.anomaly(DiagnosticEvent.Type.UNEXPECTED_REPLY, peer(), detail,
+                        ClientTolerance.UNIT_ID_MISMATCH, () -> core.evidence(AnomalyReports.Stage.EXCHANGE, pending,
+                                null, List.of(), AnomalyReports.received(frame)));
                 core.fail(pending, new ModbusProtocolException(
-                        detail + " " + Events.hint(ClientTolerance.UNIT_ID_MISMATCH)));
+                        shown + " " + Events.hint(ClientTolerance.UNIT_ID_MISMATCH)));
                 return;
             }
             core.events.tolerated(peer(), detail, ClientTolerance.UNIT_ID_MISMATCH);

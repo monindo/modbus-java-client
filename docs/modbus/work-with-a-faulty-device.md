@@ -33,6 +33,7 @@ Name only the tolerances that the log asked for.
 ```java
 ModbusClient client = ModbusClient.tcp("10.0.0.7")
         .tolerate(ClientTolerance.UNIT_ID_MISMATCH, ClientTolerance.TRAILING_BYTES)
+        .anomalyReports(true)
         .build();
 ```
 

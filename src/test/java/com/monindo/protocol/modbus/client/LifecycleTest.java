@@ -32,8 +32,10 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLSocket;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -214,6 +216,97 @@ class LifecycleTest {
         }
     }
 
+    /** A request whose time limit ends before its turn is never sent. A time limit after the answer does nothing. */
+    @Test
+    void aRequestThatTimesOutBeforeItsTurnIsNeverSent() throws Exception {
+        try (HeldTimers timers = new HeldTimers(); ScriptedServer server = new ScriptedServer();
+                ModbusClient client = tcp(server).maxInFlight(1).scheduler(timers).build()) {
+            get(client.connect());
+            int first = timers.count();
+            var answered = read(client);
+            ScriptedServer.Received request = server.next();
+            var late = client.writeSingleRegister(UNIT, 0, 1);
+            timers.fire(first + 1);
+            assertThat(failure(late)).isInstanceOf(ModbusTimeoutException.class);
+            request.reply("03020007");
+            get(answered);
+            timers.fire(first);
+            assertThat(answered).isNotCompletedExceptionally();
+            assertThat(client.statistics().count(DiagnosticEvent.Type.TIMEOUT)).isOne();
+            assertThat(server.silent()).isTrue();
+        }
+    }
+
+    /** A time limit that ends while the connection opens again keeps its result when the opening fails. */
+    @Test
+    void aTimeLimitDuringAReconnectionKeepsItsResult() throws Exception {
+        ModbusTls tls = TestPki.server();
+        try (HeldTimers timers = new HeldTimers();
+                ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+                ModbusClient client = ModbusClient.tcp("127.0.0.1", server.getLocalPort())
+                        .tls(TestPki.client("operator", "Operator")).scheduler(timers)
+                        .connectTimeout(Duration.ofSeconds(30)).reconnectDelay(Duration.ofMinutes(5)).build()) {
+            server.setSoTimeout(10_000);
+            var connected = client.connect();
+            try (Socket plain = server.accept()) {
+                SSLSocket secure = (SSLSocket) tls.context().getSocketFactory()
+                        .createSocket(plain, null, plain.getPort(), false);
+                secure.setUseClientMode(false);
+                secure.setSSLParameters(tls.parameters(false));
+                secure.startHandshake();
+                get(connected);
+                secure.close();
+            }
+            for (int i = 0; i < 500 && client.isConnected(); i++) {
+                Thread.sleep(10);
+            }
+            assertThat(client.isConnected()).isFalse();
+            int timer = timers.count();
+            var write = client.writeSingleRegister(UNIT, 0, 1);
+            try (Socket reopened = server.accept()) {
+                // The client opens a connection again: it sent a TLS handshake record and waits for the answer.
+                reopened.setSoTimeout(10_000);
+                assertThat(reopened.getInputStream().read()).isEqualTo(0x16);
+                timers.fire(timer);
+                assertThat(failure(write)).isInstanceOf(ModbusTimeoutException.class);
+            }
+            // The server closed that connection, so the opening failed. The next request fails at once, and the
+            // first keeps its time-out.
+            assertThat(failure(read(client))).hasMessageContaining("cannot connect");
+            assertThat(failure(write)).isInstanceOf(ModbusTimeoutException.class);
+        }
+    }
+
+    /** A callback can close the client, also on the thread that sends the requests. */
+    @Test
+    void aCallbackCanCloseTheClient() throws Exception {
+        ModbusClient[] client = new ModbusClient[1];
+        AtomicBoolean closeInCallback = new AtomicBoolean();
+        try (ScriptedServer server = new ScriptedServer()) {
+            client[0] = tcp(server).autoReconnect(false).callbackExecutor(task -> {
+                // Read before the task runs: the task wakes the test, which can change the flag.
+                boolean close = closeInCallback.get();
+                task.run();
+                if (close) {
+                    client[0].close();
+                }
+            }).build();
+            try {
+                get(client[0].connect());
+                var lost = read(client[0]);
+                server.next().hangUp();
+                assertThat(failure(lost)).isInstanceOf(ModbusConnectionException.class);
+                closeInCallback.set(true);
+                // Not connected: the sending thread fails this request, and the callback closes the client there.
+                assertThat(failure(read(client[0]))).hasMessageContaining("cannot connect");
+                assertThat(failure(read(client[0]))).hasMessageContaining("closed");
+                assertThat(server.connections).hasSize(1);
+            } finally {
+                client[0].close();
+            }
+        }
+    }
+
     @Test
     void aCallbackExecutorThatRefusesDoesNotLoseTheResult() throws Exception {
         try (ScriptedServer server = new ScriptedServer();
@@ -371,5 +464,34 @@ class LifecycleTest {
         assertThat(failure(read(client[0]))).isInstanceOf(ModbusConnectionException.class);
         assertThat(opens[0]).isEqualTo(2);
         assertThat(client[0].isConnected()).isFalse();
+    }
+
+    /**
+     * A scheduler that keeps its tasks: a task runs only when the test fires it, so the order of the time limits
+     * does not depend on the speed of the machine.
+     */
+    private static final class HeldTimers extends ScheduledThreadPoolExecutor {
+
+        private final List<Runnable> tasks = new CopyOnWriteArrayList<>();
+
+        HeldTimers() {
+            super(1);
+            setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        }
+
+        @Override
+        public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+            tasks.add(command);
+            // The returned future is cancelled as usual; the task itself never runs from here.
+            return super.schedule(() -> { }, 1, TimeUnit.HOURS);
+        }
+
+        int count() {
+            return tasks.size();
+        }
+
+        void fire(int index) {
+            tasks.get(index).run();
+        }
     }
 }

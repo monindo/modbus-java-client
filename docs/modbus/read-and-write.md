@@ -5,7 +5,9 @@ This guide shows how to exchange data with a Modbus TCP server.
 1. Create the client. Give the server name. The default port is 502.
 
    ```java
-   ModbusClient client = ModbusClient.tcp("192.0.2.10").requestTimeout(Duration.ofSeconds(2)).build();
+   ModbusClient client = ModbusClient.tcp("192.0.2.10").requestTimeout(Duration.ofSeconds(2))
+           .anomalyReports(true)
+           .build();
    ```
 
 2. Connect. The client opens no socket before this call.
@@ -18,22 +20,33 @@ This guide shows how to exchange data with a Modbus TCP server.
 
    ```java
    UnitId unit = new UnitId(1);
-   RegisterValues values = client.readHoldingRegisters(unit, 0, 2).toCompletableFuture().join();
+   RegisterValues values = client.readHoldingRegisters(unit, 0, 4).toCompletableFuture().join();
    ```
 
-4. Convert two registers to a 32-bit value. Read the manual of the device for the word and byte order.
+4. Get typed values from the registers. Read the manual of the device for the word order and the decimals.
 
    ```java
-   int number = RegisterConversions.toInt32(values, 0, WordOrder.HIGH_WORD_FIRST, RegisterByteOrder.BIG_ENDIAN);
+   float temperature = values.getFloat(0, WordOrder.CDAB);
+   BigDecimal energy = values.getDecimal(2, IntegerType.UINT32, WordOrder.CDAB, 2);
    ```
 
-5. Write.
+   The [data types reference](https://github.com/monindo/modbus-java-common/blob/main/docs/modbus/data-types-reference.md)
+   gives all the types and word orders.
+
+5. Write one register.
 
    ```java
    client.writeSingleRegister(unit, 10, 500).toCompletableFuture().join();
    ```
 
-6. Handle failures. A write that ends with a time-out can be done or not done: read the value to know.
+6. Write typed values. Put them in registers with a builder, then write the registers.
+
+   ```java
+   RegisterValues setpoint = RegisterValues.builder().putFloat(21.5f, WordOrder.CDAB).build();
+   client.writeMultipleRegisters(unit, 100, setpoint).toCompletableFuture().join();
+   ```
+
+7. Handle failures. A write that ends with a time-out can be done or not done: read the value to know.
 
    ```java
    client.writeSingleRegister(unit, 10, 500).whenComplete((ok, failure) -> {
@@ -45,7 +58,7 @@ This guide shows how to exchange data with a Modbus TCP server.
    });
    ```
 
-7. Close the client when you stop.
+8. Close the client when you stop.
 
    ```java
    client.close();

@@ -1,5 +1,9 @@
 # modbus-java-client
 
+[![Maven Central](https://img.shields.io/maven-central/v/com.monindo.protocol/modbus-client?label=Maven%20Central)](https://central.sonatype.com/artifact/com.monindo.protocol/modbus-client)
+[![Licence](https://img.shields.io/github/license/monindo/modbus-java-client)](LICENSE)
+[![Java 21](https://img.shields.io/badge/Java-21%2B-orange)](https://openjdk.org/projects/jdk/21/)
+
 A Modbus client (master) library for Java applications that read and write the data of Modbus devices. It speaks
 Modbus TCP, Modbus/TCP Security, and RTU or ASCII on a serial line or through a gateway. It is part of the
 [Monindo protocol libraries](#monindo-protocol-libraries).
@@ -44,14 +48,14 @@ Maven Central has the library. Add it to the `pom.xml` of your project:
 <dependency>
     <groupId>com.monindo.protocol</groupId>
     <artifactId>modbus-client</artifactId>
-    <version>0.1.1</version>
+    <version>0.1.2</version>
 </dependency>
 ```
 
 With Gradle:
 
 ```kotlin
-implementation("com.monindo.protocol:modbus-client:0.1.1")
+implementation("com.monindo.protocol:modbus-client:0.1.2")
 ```
 
 The client brings modbus-common with it.
@@ -61,10 +65,11 @@ The client brings modbus-common with it.
 Build and install the libraries (see [Build](#build)). Then add `com.monindo.protocol:modbus-client` to your project.
 
 ```java
-try (ModbusClient client = ModbusClient.tcp("192.0.2.10").build()) {
+try (ModbusClient client = ModbusClient.tcp("192.0.2.10").anomalyReports(true).build()) {
     client.connect().toCompletableFuture().join();
     UnitId unit = new UnitId(1);
     RegisterValues values = client.readHoldingRegisters(unit, 0, 10).toCompletableFuture().join();
+    float temperature = values.getFloat(0, WordOrder.CDAB);
     client.writeSingleRegister(unit, 100, 1234).toCompletableFuture().join();
 }
 ```
@@ -79,9 +84,11 @@ Continue with [Read and write data](docs/modbus/read-and-write.md).
 | Use Modbus/TCP Security | [Connect with TLS](docs/modbus/connect-with-tls.md) |
 | Use RTU or ASCII, or a gateway | [Use a serial line or a gateway](docs/modbus/use-a-serial-line.md) |
 | Accept the fault of a device | [Work with a faulty device](docs/modbus/work-with-a-faulty-device.md) |
+| Send a protocol anomaly to the maintainers | [Report a protocol anomaly](docs/modbus/report-a-protocol-anomaly.md) |
 | Look up operations, settings and failures | [Client reference](docs/modbus/client-reference.md) |
 | See the tested servers | [Compatibility](docs/modbus/compatibility.md) |
 | See every page | [Documentation](docs/README.md) |
+| See what changed in each version | [Changelog](CHANGELOG.md) |
 
 ## Tested with
 

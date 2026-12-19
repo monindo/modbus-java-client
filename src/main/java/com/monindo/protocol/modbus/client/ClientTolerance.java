@@ -8,8 +8,12 @@ package com.monindo.protocol.modbus.client;
  * logger {@code com.monindo.protocol.modbus} says {@code refused by strict mode} and gives the flag to add. The
  * exception of the failed request says the same.
  *
+ * {@snippet class=JavadocSnippetsTest region=tolerate}
+ *
  * <p>Each use is logged and counted as {@code FAULT_TOLERATED}. No tolerance invents data, and none accepts another
- * function code or too little data.
+ * function code, another address or too little data.
+ *
+ * @see ModbusClient.Builder#tolerate(ClientTolerance...)
  */
 public enum ClientTolerance {
 
