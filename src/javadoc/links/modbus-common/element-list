@@ -1,4 +1,5 @@
 module:com.monindo.protocol.modbus.common
 com.monindo.protocol.modbus
+com.monindo.protocol.modbus.points
 com.monindo.protocol.modbus.serial
 com.monindo.protocol.modbus.tls

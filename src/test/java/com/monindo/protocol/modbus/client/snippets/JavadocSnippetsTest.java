@@ -8,6 +8,10 @@ import com.monindo.protocol.modbus.UnitId;
 import com.monindo.protocol.modbus.WordOrder;
 import com.monindo.protocol.modbus.client.ClientTolerance;
 import com.monindo.protocol.modbus.client.ModbusClient;
+import com.monindo.protocol.modbus.client.poll.Poller;
+import com.monindo.protocol.modbus.points.Point;
+import com.monindo.protocol.modbus.points.ValueType;
+import java.math.BigDecimal;
 import com.monindo.protocol.modbus.serial.Parity;
 import com.monindo.protocol.modbus.serial.SerialMode;
 import com.monindo.protocol.modbus.serial.SerialSettings;
@@ -39,6 +43,21 @@ class JavadocSnippetsTest {
             long starts = registers.getUint32(2, WordOrder.CDAB);
 
             client.writeSingleRegister(unit, 10, 500).toCompletableFuture().join();
+        }
+        // @end
+    }
+
+    @SuppressWarnings("try") // the poller only has to stay open
+    static void poller(ModbusClient client) {
+        // @start region=poller
+        Point temperature = Point.inputRegister("temperature", 0)
+                .type(ValueType.INT16).scale(new BigDecimal("0.1")).build();
+        try (Poller poller = Poller.of(client, new UnitId(1))   // a connected client
+                .every(Duration.ofSeconds(1), List.of(temperature))
+                .onChange(sample -> System.out.println(sample.point().name() + " " + sample.value()
+                        + " " + sample.failure()))
+                .start()) {
+            // The poller reads until you close it. poller.latest("temperature") gives the last result.
         }
         // @end
     }

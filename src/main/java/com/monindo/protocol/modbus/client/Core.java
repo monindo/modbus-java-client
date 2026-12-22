@@ -113,8 +113,9 @@ final class Core {
 
     private void start(Pending<?> pending) {
         pending.deadline = System.nanoTime() + requestTimeout.toNanos();
+        Pending.Attempt attempt = pending.current();
         try {
-            pending.timer = scheduler.schedule(() -> expire(pending), requestTimeout.toNanos(), TimeUnit.NANOSECONDS);
+            pending.timer = scheduler.schedule(() -> expire(attempt), requestTimeout.toNanos(), TimeUnit.NANOSECONDS);
         } catch (RejectedExecutionException e) {
             fail(pending, new ModbusConnectionException("the scheduler does not take tasks"));
             return;
@@ -122,13 +123,14 @@ final class Core {
         link.submit(pending);
     }
 
-    private void expire(Pending<?> pending) {
-        if (!pending.done.get()) {
+    private void expire(Pending.Attempt attempt) {
+        Pending<?> pending = attempt.pending();
+        if (attempt.isCurrent()) {
             events.emit(DiagnosticEvent.Type.TIMEOUT, "", "no answer to function "
                     + pending.request.functionCode().value());
             link.timedOut(pending);
             String cause = pending.discarded;
-            fail(pending, new ModbusTimeoutException("no answer within " + requestTimeout.toMillis() + " ms"
+            fail(attempt, new ModbusTimeoutException("no answer within " + requestTimeout.toMillis() + " ms"
                     + (cause == null ? "" : "; a response was discarded: " + cause)));
         }
     }
@@ -223,9 +225,9 @@ final class Core {
         if (detail.equals(message)) {
             return e;
         }
-        String fixed = message.substring(e.reason().name().length() + 2, message.lastIndexOf(" ("));
+        // What the anomaly report added goes after the description, not after the input bytes.
         return DecodeException.forRequest(e.reason(), e.exceptionCode().map(ExceptionCode::value).orElse(0),
-                fixed + detail.substring(message.length()), pdu);
+                e.detail() + detail.substring(message.length()), pdu);
     }
 
     /** Keeps the basic device identification of a unit for anomaly reports, when they are on. */
@@ -276,8 +278,25 @@ final class Core {
 
     /** Ends a request with a failure, or sends a read again. */
     void fail(Pending<?> pending, ModbusException failure) {
-        if ((failure instanceof ModbusTimeoutException || failure instanceof ModbusConnectionException) && !closed
-                && !pending.done.get() && pending.retriesLeft.getAndDecrement() > 0) {
+        fail(pending.current(), failure);
+    }
+
+    /**
+     * Ends an attempt with a failure: a read with retries left goes again, another request fails. A time-out or a lost
+     * connection of an attempt that is no longer current changes nothing.
+     */
+    void fail(Pending.Attempt attempt, ModbusException failure) {
+        Pending<?> pending = attempt.pending();
+        boolean transport = failure instanceof ModbusTimeoutException || failure instanceof ModbusConnectionException;
+        if (transport && !closed && pending.attempt.get() != attempt.number()) {
+            return;
+        }
+        if (transport && !closed && !pending.done.get() && pending.retriesLeft.get() > 0) {
+            // Only one of two failures of the same attempt sends the request again.
+            if (!pending.attempt.compareAndSet(attempt.number(), attempt.number() + 1)) {
+                return;
+            }
+            pending.retriesLeft.decrementAndGet();
             events.emit(DiagnosticEvent.Type.RETRY, "", "read sent again");
             cleanUp(pending);
             live.add(pending);

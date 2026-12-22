@@ -1,6 +1,8 @@
 # modbus-java-client
 
-[![Maven Central](https://img.shields.io/maven-central/v/com.monindo.protocol/modbus-client?label=Maven%20Central)](https://central.sonatype.com/artifact/com.monindo.protocol/modbus-client)
+[![Maven](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Fmaven.monindo.com%2Fcom%2Fmonindo%2Fprotocol%2Fmodbus-client%2Fmaven-metadata.xml&label=maven.monindo.com)](https://maven.monindo.com/com/monindo/protocol/modbus-client/maven-metadata.xml)
+[![Javadoc](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Fmaven.monindo.com%2Fcom%2Fmonindo%2Fprotocol%2Fmodbus-client%2Fmaven-metadata.xml&label=Javadoc&color=blue)](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.1.3/javadoc/index.html)
+[![SBOM](https://img.shields.io/badge/SBOM-CycloneDX-blue)](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.1.3/modbus-client-0.1.3-cyclonedx.json)
 [![Licence](https://img.shields.io/github/license/monindo/modbus-java-client)](LICENSE)
 [![Java 21](https://img.shields.io/badge/Java-21%2B-orange)](https://openjdk.org/projects/jdk/21/)
 
@@ -25,6 +27,7 @@ ASCII:** 88 of 88 checks pass. See the [compatibility matrix](docs/modbus/compat
 - An asynchronous, thread-safe API: each operation returns a `CompletionStage` that completes once, within its time
   limit.
 - Bounded queues, automatic reconnection, and events and counters for diagnostics.
+- A poller for named points: merged block reads, change callbacks and writes by point.
 
 ## Good to know
 
@@ -42,27 +45,45 @@ ASCII:** 88 of 88 checks pass. See the [compatibility matrix](docs/modbus/compat
 
 ## Add the dependency
 
-Maven Central has the library. Add it to the `pom.xml` of your project:
+The library is in the Maven repository of Monindo. Add the repository to the `pom.xml` of your project:
+
+```xml
+<repositories>
+    <repository>
+        <id>monindo</id>
+        <url>https://maven.monindo.com</url>
+    </repository>
+</repositories>
+```
+
+Then add the dependency:
 
 ```xml
 <dependency>
     <groupId>com.monindo.protocol</groupId>
     <artifactId>modbus-client</artifactId>
-    <version>0.1.2</version>
+    <version>0.1.3</version>
 </dependency>
 ```
 
 With Gradle:
 
 ```kotlin
-implementation("com.monindo.protocol:modbus-client:0.1.2")
+repositories {
+    mavenCentral()
+    maven("https://maven.monindo.com")
+}
+
+dependencies {
+    implementation("com.monindo.protocol:modbus-client:0.1.3")
+}
 ```
 
 The client brings modbus-common with it.
 
 ## Quick start
 
-Build and install the libraries (see [Build](#build)). Then add `com.monindo.protocol:modbus-client` to your project.
+Add `com.monindo.protocol:modbus-client` to your project (see [Add the dependency](#add-the-dependency)).
 
 ```java
 try (ModbusClient client = ModbusClient.tcp("192.0.2.10").anomalyReports(true).build()) {
@@ -86,7 +107,9 @@ Continue with [Read and write data](docs/modbus/read-and-write.md).
 | Accept the fault of a device | [Work with a faulty device](docs/modbus/work-with-a-faulty-device.md) |
 | Send a protocol anomaly to the maintainers | [Report a protocol anomaly](docs/modbus/report-a-protocol-anomaly.md) |
 | Look up operations, settings and failures | [Client reference](docs/modbus/client-reference.md) |
+| Read named points on a schedule, and write them | [Poller reference](docs/modbus/poller-reference.md) |
 | See the tested servers | [Compatibility](docs/modbus/compatibility.md) |
+| See every public class and method | [Javadoc](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.1.3/javadoc/index.html) |
 | See every page | [Documentation](docs/README.md) |
 | See what changed in each version | [Changelog](CHANGELOG.md) |
 
@@ -122,6 +145,32 @@ access to the Modbus devices. The project does not claim IEC 62443 compliance or
 To report a vulnerability, read [SECURITY.md](SECURITY.md). To report a bug or ask for a feature, read
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## SBOM and signatures
+
+Each release in the Maven repository has an SBOM, in the CycloneDX format. It lists the library and its dependencies,
+with their versions and licences. Read the
+[SBOM of the latest release](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.1.3/modbus-client-0.1.3-cyclonedx.json).
+
+Monindo signs each file of a release with its release key. The signature of a file is the file with `.asc` added to
+its name, in the same folder. The release key:
+
+- User ID: `Monindo <dev@monindo.com>`
+- Fingerprint: `9B89 50E0 AE27 1249 B236  D753 7F60 8781 D422 5E28`
+
+To verify the jar of the latest release, download the jar and its signature, get the key from a key server, then
+verify the signature:
+
+```bash
+URL=https://maven.monindo.com/com/monindo/protocol/modbus-client/0.1.3
+curl -fsSLO "$URL/modbus-client-0.1.3.jar"
+curl -fsSLO "$URL/modbus-client-0.1.3.jar.asc"
+gpg --keyserver hkps://keys.openpgp.org --recv-keys 9B8950E0AE271249B236D7537F608781D4225E28
+gpg --verify modbus-client-0.1.3.jar.asc modbus-client-0.1.3.jar
+```
+
+gpg must print `Good signature from "Monindo <dev@monindo.com>"`. If it warns that the key is not certified, make
+sure that the fingerprint that it prints is the fingerprint above.
+
 ## Monindo protocol libraries
 
 Monindo publishes open-source Java libraries for building and industrial automation protocols. They share one
@@ -137,6 +186,9 @@ until the application allows them, and tests against independent third-party imp
 ## Licence
 
 AGPL-3.0-only. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+A commercial licence will be available from February 2027. The founder price is a discounted
+$299 per year, locked in for three years. Details are coming soon.
 
 MODBUS is a registered trademark of Schneider Electric USA, Inc., used under licence by the Modbus Organization, Inc.
 This project is not affiliated with or endorsed by them.

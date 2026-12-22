@@ -15,7 +15,8 @@ class ModuleDescriptorTest {
     @Test
     void exportsAndRequiresAreAsDesigned() throws IOException {
         ModuleDescriptor d = ModuleChecks.descriptor("com.monindo.protocol.modbus.client");
-        Map<String, Set<String>> expected = Map.of("com.monindo.protocol.modbus.client", Set.of());
+        Map<String, Set<String>> expected = Map.of("com.monindo.protocol.modbus.client", Set.of(),
+                "com.monindo.protocol.modbus.client.poll", Set.of());
         assertThat(ModuleChecks.exports(d)).isEqualTo(expected);
         ModuleChecks.closedAndPackagesComplete(d, Set.of("java.base", "com.monindo.protocol.modbus.common"));
     }

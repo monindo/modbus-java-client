@@ -49,7 +49,7 @@ final class TcpLink implements Link {
     private final boolean autoReconnect;
     private final ScheduledExecutorService scheduler;
     private final Semaphore window;
-    private final BlockingQueue<Pending<?>> queue = new LinkedBlockingQueue<>();
+    private final BlockingQueue<Pending.Attempt> queue = new LinkedBlockingQueue<>();
     private final Map<Integer, Sent> waiting = new ConcurrentHashMap<>();
     private final ReentrantLock lock = new ReentrantLock();
     private final AtomicReference<Connection> current = new AtomicReference<>();
@@ -67,7 +67,7 @@ final class TcpLink implements Link {
     private record Connection(Socket socket, OutputStream out) {
     }
 
-    private record Sent(Pending<?> pending, Connection connection) {
+    private record Sent(Pending.Attempt attempt, Connection connection) {
     }
 
     TcpLink(Core core, String host, int port, ModbusTls tls, Duration connectTimeout, Duration receiveTimeout,
@@ -101,7 +101,7 @@ final class TcpLink implements Link {
 
     @Override
     public void submit(Pending<?> pending) {
-        queue.add(pending);
+        queue.add(pending.current());
         if (closed) {
             drain();
         }
@@ -114,17 +114,17 @@ final class TcpLink implements Link {
 
     @Override
     public void abandon(Pending<?> pending) {
-        queue.remove(pending);
-        waiting.values().removeIf(s -> s.pending() == pending);
+        queue.removeIf(a -> a.pending() == pending);
+        waiting.values().removeIf(s -> s.attempt().pending() == pending);
     }
 
     /** It runs on the timer thread, so it takes no lock that a connection attempt holds. */
     @Override
     public void timedOut(Pending<?> pending) {
-        queue.remove(pending);
+        queue.removeIf(a -> a.pending() == pending);
         Connection connection = current.get();
         boolean stuck = writing == pending;
-        if (waiting.values().removeIf(s -> s.pending() == pending)) {
+        if (waiting.values().removeIf(s -> s.attempt().pending() == pending)) {
             stuck |= silent.incrementAndGet() >= SILENT_LIMIT;
         }
         if (stuck && connection != null) {
@@ -151,8 +151,8 @@ final class TcpLink implements Link {
     }
 
     private void drain() {
-        for (Pending<?> p = queue.poll(); p != null; p = queue.poll()) {
-            core.fail(p, new ModbusConnectionException("the client is closed"));
+        for (Pending.Attempt a = queue.poll(); a != null; a = queue.poll()) {
+            core.fail(a, new ModbusConnectionException("the client is closed"));
         }
     }
 
@@ -208,14 +208,17 @@ final class TcpLink implements Link {
     private void write() {
         try {
             while (!closed) {
-                Pending<?> pending = queue.take();
-                if (pending.done.get()) {
+                Pending.Attempt attempt = queue.take();
+                if (!attempt.isCurrent()) {
                     continue;
                 }
                 window.acquire();
-                pending.onRelease(window::release);
-                if (!pending.done.get()) {
-                    send(pending);
+                attempt.pending().onRelease(window::release);
+                if (attempt.isCurrent()) {
+                    send(attempt);
+                } else {
+                    // It ended or went again while it waited for the window.
+                    attempt.pending().release();
                 }
             }
         } catch (InterruptedException e) {
@@ -225,7 +228,8 @@ final class TcpLink implements Link {
         }
     }
 
-    private void send(Pending<?> pending) {
+    private void send(Pending.Attempt attempt) {
+        Pending<?> pending = attempt.pending();
         Connection connection;
         Sent sent;
         int id;
@@ -246,10 +250,12 @@ final class TcpLink implements Link {
                 transaction = transaction + 1 & 0xFFFF;
             } while (waiting.containsKey(transaction));
             id = transaction;
-            sent = new Sent(pending, connection);
+            sent = new Sent(attempt, connection);
             waiting.put(id, sent);
         } catch (IOException e) {
-            core.fail(pending, new ModbusConnectionException("cannot connect to " + peer()));
+            ModbusConnectionException failure = new ModbusConnectionException("cannot connect to " + peer());
+            failure.initCause(e);
+            core.fail(attempt, failure);
             return;
         } finally {
             lock.unlock();
@@ -262,7 +268,7 @@ final class TcpLink implements Link {
             drop(connection, "write failed");
             // The connection can have been dropped before this request was registered.
             if (waiting.remove(id, sent)) {
-                core.fail(pending, new ModbusConnectionException("connection lost: write failed"));
+                core.fail(attempt, new ModbusConnectionException("connection lost: write failed"));
             }
         } finally {
             writing = null;
@@ -306,7 +312,8 @@ final class TcpLink implements Link {
         if (frame.header().protocolId() != Mbap.PROTOCOL_ID) {
             if (!core.tolerances.contains(ClientTolerance.PROTOCOL_ID)) {
                 Sent refused = waiting.get(frame.header().transactionId());
-                Pending<?> asked = refused != null && refused.connection() == connection ? refused.pending() : null;
+                Pending<?> asked = refused != null && refused.connection() == connection
+                        ? refused.attempt().pending() : null;
                 String detail = core.events.anomaly(DiagnosticEvent.Type.UNEXPECTED_REPLY, peer(),
                         "protocol id is not 0", ClientTolerance.PROTOCOL_ID, () -> core.evidence(
                                 AnomalyReports.Stage.MBAP, asked, null, List.of(), AnomalyReports.received(frame)));
@@ -324,7 +331,7 @@ final class TcpLink implements Link {
             return;
         }
         silent.set(0);
-        Pending<?> pending = sent.pending();
+        Pending<?> pending = sent.attempt().pending();
         UnitId unit = frame.header().unitId();
         if (!pending.unit.equals(UnitId.TCP_DIRECT) && !pending.unit.equals(unit)) {
             String detail = "the reply is from unit " + unit.value() + ", not " + pending.unit.value();
@@ -349,7 +356,7 @@ final class TcpLink implements Link {
         core.events.emit(DiagnosticEvent.Type.DISCONNECTED, peer(), reason);
         for (Map.Entry<Integer, Sent> entry : waiting.entrySet()) {
             if (entry.getValue().connection() == connection && waiting.remove(entry.getKey(), entry.getValue())) {
-                core.fail(entry.getValue().pending(), new ModbusConnectionException("connection lost: " + reason));
+                core.fail(entry.getValue().attempt(), new ModbusConnectionException("connection lost: " + reason));
             }
         }
     }

@@ -22,6 +22,7 @@
  *       description lists the operations, the failures and the rules for threads.</li>
  *   <li>{@link com.monindo.protocol.modbus.RegisterValues}: get typed values from registers, and put them in
  *       registers: integers, floats, values with decimals and text.</li>
+ *   <li>{@link com.monindo.protocol.modbus.client.poll.Poller}: read named points on a schedule, and write them.</li>
  *   <li>{@link com.monindo.protocol.modbus.client.ClientTolerance}: accept a known fault of a device.</li>
  *   <li>{@link com.monindo.protocol.modbus.serial.SerialChannel}: the interface of a serial line. For a serial port
  *       of this computer, add the module {@code com.monindo.protocol.modbus.serial.jserialcomm}.</li>
@@ -46,4 +47,5 @@ module com.monindo.protocol.modbus.client {
     requires transitive com.monindo.protocol.modbus.common;
 
     exports com.monindo.protocol.modbus.client;
+    exports com.monindo.protocol.modbus.client.poll;
 }

@@ -261,7 +261,8 @@ public final class ModbusClient implements AutoCloseable {
      * before the first request.
      *
      * @return a stage that completes when the connection is open, or fails with a
-     *         {@link ModbusConnectionException} if it cannot be opened or if the client is closed
+     *         {@link ModbusConnectionException} if it cannot be opened or if the client is closed; its cause, if there
+     *         is one, says why it cannot be opened
      */
     public CompletionStage<Void> connect() {
         CompletableFuture<Void> result = new CompletableFuture<>();
@@ -275,7 +276,9 @@ public final class ModbusClient implements AutoCloseable {
                 started = true;
                 result.complete(null);
             } catch (IOException | RuntimeException e) {
-                result.completeExceptionally(new ModbusConnectionException("cannot connect"));
+                ModbusConnectionException failure = new ModbusConnectionException("cannot connect");
+                failure.initCause(e);
+                result.completeExceptionally(failure);
             }
         });
         return result;

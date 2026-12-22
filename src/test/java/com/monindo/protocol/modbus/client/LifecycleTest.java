@@ -111,6 +111,18 @@ class LifecycleTest {
     }
 
     @Test
+    void aFailedConnectKeepsItsCause() throws Exception {
+        int port;
+        try (java.net.ServerSocket free = new java.net.ServerSocket(0)) {
+            port = free.getLocalPort();
+        }
+        try (ModbusClient client = ModbusClient.tcp("127.0.0.1", port).build()) {
+            assertThat(failure(client.connect())).isInstanceOf(ModbusConnectionException.class)
+                    .hasCauseInstanceOf(java.net.ConnectException.class);
+        }
+    }
+
+    @Test
     void withoutReconnectALostConnectionStaysLost() throws Exception {
         try (ScriptedServer server = new ScriptedServer();
                 ModbusClient client = tcp(server).autoReconnect(false).build()) {
@@ -118,7 +130,8 @@ class LifecycleTest {
             var first = read(client);
             server.next().hangUp();
             assertThat(failure(first)).isInstanceOf(ModbusConnectionException.class);
-            assertThat(failure(read(client))).hasMessageContaining("cannot connect");
+            assertThat(failure(read(client))).hasMessageContaining("cannot connect")
+                    .hasCauseInstanceOf(java.io.IOException.class);
             assertThat(client.isConnected()).isFalse();
             assertThat(server.connections).hasSize(1);
         }

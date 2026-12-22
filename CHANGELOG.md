@@ -3,6 +3,24 @@
 The changes in each released version of this library, the most recent first. Each version also has a release page on
 GitHub, with how to get the files and how to verify them.
 
+## 0.1.3 - 2026-12-22
+
+- New package `com.monindo.protocol.modbus.client.poll`. `Poller` reads points on a schedule, with one period for each
+  group of points.
+- The poller merges adjacent points into one request. By default, it reads no address outside your points.
+- You get each result, or only the changes. A failure gives failed samples, and the polling continues.
+- The poller writes a point with function 05, 06 or 16. The client sends each write once.
+- Named points and CSV point maps come from modbus-common 0.1.3. The new page "Poller reference" describes the poller.
+- A retry of a read on a serial line is now always sent.
+- A late failure or time-out of an earlier attempt no longer sends a read twice, or ends a newer attempt.
+- When a connection fails, the `ModbusConnectionException` now gives the cause.
+- After `close()`, your `DiagnosticListener` still gets the waiting events. The library no longer interrupts it.
+- A second `ModbusTls` build now fails with `IllegalStateException`. Call `identity(...)` again before you build again.
+- The issue form for protocol anomalies also accepts a probe report of the `modbus` command-line tool.
+- The library is now published in the Maven repository https://maven.monindo.com. Add this repository to your build.
+- The README links to the API documentation and the SBOM, and tells how to verify a file.
+- The README announces a commercial licence, available from February 2027. This release is under AGPL-3.0-only.
+
 ## 0.1.2 - 2026-12-19
 
 - New builder option `anomalyReports(boolean)`, off by default. The client then logs one line on the logger

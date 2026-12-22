@@ -10,6 +10,7 @@ import com.monindo.protocol.modbus.UnitId;
 import com.monindo.protocol.modbus.codec.AsciiFramer;
 import com.monindo.protocol.modbus.codec.RtuFramer;
 import com.monindo.protocol.modbus.kb.Requirement;
+import com.monindo.protocol.modbus.serial.SerialChannel;
 import com.monindo.protocol.modbus.serial.SerialMode;
 import com.monindo.protocol.modbus.serial.SerialSettings;
 import com.monindo.protocol.modbus.serial.SocketSerialChannel;
@@ -27,6 +28,8 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -133,6 +136,49 @@ class SerialClientTest {
                 assertThat(get(other).get(0)).isEqualTo(9);
             }
         }
+    }
+
+    @Test
+    @Tag("security")
+    @Requirement("SEC-AVAIL-001")
+    void eachRetryOfAReadGoesOnTheLine() throws Exception {
+        AtomicInteger sent = new AtomicInteger();
+        AtomicBoolean late = new AtomicBoolean(true);
+        SerialChannel silent = new SerialChannel() {
+            @Override
+            public void open(SerialSettings settings) {
+            }
+
+            @Override
+            public int read(byte[] buffer, int offset, int length, Duration timeout) throws IOException {
+                try {
+                    // The first wait ends after the time limit of the request, as on a busy machine.
+                    Thread.sleep(sent.get() == 1 && late.getAndSet(false) ? 1300 : timeout.toMillis());
+                } catch (InterruptedException e) {
+                    throw new IOException(e);
+                }
+                return 0;
+            }
+
+            @Override
+            public void write(byte[] data) {
+                sent.incrementAndGet();
+            }
+
+            @Override
+            public void discardInput() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        client = ModbusClient.serial(() -> silent, SerialMode.RTU, SerialSettings.DEFAULT)
+                .requestTimeout(Duration.ofSeconds(1)).readRetries(2).build();
+        get(client.connect());
+        assertThat(failure(client.readHoldingRegisters(UNIT, 0, 1))).isInstanceOf(ModbusTimeoutException.class);
+        Thread.sleep(200);
+        assertThat(sent).hasValue(3);
     }
 
     @Test

@@ -23,6 +23,8 @@ final class Pending<T> {
     /** What the transport frees when this attempt ends. */
     private final AtomicReference<Runnable> release = new AtomicReference<>();
     volatile long deadline;
+    /** The number of the current attempt: 0 for the first, one more for each retry. */
+    final AtomicInteger attempt = new AtomicInteger();
     final AtomicInteger retriesLeft = new AtomicInteger();
     volatile ScheduledFuture<?> timer;
     /** Why a response to this request was discarded. The time-out message gives it. */
@@ -36,7 +38,7 @@ final class Pending<T> {
     }
 
     void onRelease(Runnable action) {
-        // Two retries can race and send a read twice: what the first attempt holds is freed, never lost.
+        // What an earlier attempt still holds is freed, never lost.
         Runnable earlier = release.getAndSet(action);
         if (earlier != null) {
             earlier.run();
@@ -52,6 +54,18 @@ final class Pending<T> {
         if (action != null) {
             action.run();
         }
+    }
+
+    /** One transmission of this request, as a link holds it. A retry makes the earlier one stale. */
+    record Attempt(Pending<?> pending, int number) {
+
+        boolean isCurrent() {
+            return !pending.done.get() && pending.attempt.get() == number;
+        }
+    }
+
+    Attempt current() {
+        return new Attempt(this, attempt.get());
     }
 
     long remainingNanos() {

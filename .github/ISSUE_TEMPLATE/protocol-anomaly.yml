@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Use this form for a line that starts with `Modbus anomaly report`. The library writes these lines when you
-        set `anomalyReports(true)` on its builder.
+        set `anomalyReports(true)` on its builder. Give the line, a probe report, or both.
 
         Read the line before you send it. The library removes texts, file records and addresses from it. Numbers
         stay, such as register addresses and values. If one of them must stay private, do not send the line.
@@ -20,8 +20,12 @@ body:
       label: "Anomaly report"
       description: "Paste the whole line. Do not change it: the maintainers check it against its hash."
       render: text
-    validations:
-      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: "Probe report of the device"
+      description: "Optional. The output of `modbus probe -o json`, if you use the command-line tool."
+      render: json
   - type: input
     id: vendor
     attributes:

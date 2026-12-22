@@ -24,6 +24,7 @@ class DocsConsistencyTest {
             "internal/security/THREAT_MODEL.md",
             "internal/security/SECURITY_TEST_RESULTS.md",
             "docs/modbus/client-reference.md",
+            "docs/modbus/poller-reference.md",
             "docs/modbus/read-and-write.md",
             "docs/modbus/connect-with-tls.md",
             "docs/modbus/use-a-serial-line.md",

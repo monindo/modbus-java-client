@@ -37,7 +37,7 @@ final class SerialClientLink implements Link {
     private final Duration asciiGap;
     private final Duration turnaround;
     private final boolean autoReconnect;
-    private final BlockingQueue<Pending<?>> queue = new LinkedBlockingQueue<>();
+    private final BlockingQueue<Pending.Attempt> queue = new LinkedBlockingQueue<>();
     private final ReentrantLock lock = new ReentrantLock();
     private volatile Line line;
     private volatile boolean closed;
@@ -78,7 +78,7 @@ final class SerialClientLink implements Link {
 
     @Override
     public void submit(Pending<?> pending) {
-        queue.add(pending);
+        queue.add(pending.current());
         if (closed) {
             drain();
         }
@@ -91,12 +91,12 @@ final class SerialClientLink implements Link {
 
     @Override
     public void timedOut(Pending<?> pending) {
-        queue.remove(pending);
+        queue.removeIf(a -> a.pending() == pending);
     }
 
     @Override
     public void abandon(Pending<?> pending) {
-        queue.remove(pending);
+        queue.removeIf(a -> a.pending() == pending);
     }
 
     @Override
@@ -111,8 +111,8 @@ final class SerialClientLink implements Link {
     }
 
     private void drain() {
-        for (Pending<?> p = queue.poll(); p != null; p = queue.poll()) {
-            core.fail(p, new ModbusConnectionException("the client is closed"));
+        for (Pending.Attempt a = queue.poll(); a != null; a = queue.poll()) {
+            core.fail(a, new ModbusConnectionException("the client is closed"));
         }
     }
 
@@ -152,9 +152,9 @@ final class SerialClientLink implements Link {
     private void run() {
         try {
             while (!closed) {
-                Pending<?> pending = queue.take();
-                if (!pending.done.get()) {
-                    exchange(pending);
+                Pending.Attempt attempt = queue.take();
+                if (attempt.isCurrent()) {
+                    exchange(attempt);
                 }
             }
         } catch (InterruptedException e) {
@@ -181,7 +181,8 @@ final class SerialClientLink implements Link {
         return Math.min(core.requestTimeout().toNanos() / 2, 1_000_000_000L);
     }
 
-    private void exchange(Pending<?> pending) throws InterruptedException {
+    private void exchange(Pending.Attempt attempt) throws InterruptedException {
+        Pending<?> pending = attempt.pending();
         boolean sent = false;
         boolean answered = false;
         try {
@@ -201,7 +202,7 @@ final class SerialClientLink implements Link {
             Long until = unsettled.remove(pending.unit);
             if (until != null) {
                 settle(used, until);
-                if (pending.done.get()) {
+                if (!attempt.isCurrent()) {
                     return;
                 }
             }
@@ -215,7 +216,7 @@ final class SerialClientLink implements Link {
                 core.broadcastSent(pending);
                 return;
             }
-            while (!closed && !pending.done.get() && pending.remainingNanos() > 0) {
+            while (!closed && attempt.isCurrent() && pending.remainingNanos() > 0) {
                 for (SerialFrame frame : used.link().poll(Duration.ofNanos(
                         Math.min(pending.remainingNanos(), 100_000_000L)))) {
                     if (!frame.address().equals(pending.unit)) {
@@ -230,7 +231,9 @@ final class SerialClientLink implements Link {
             if (!closed) {
                 drop();
             }
-            core.fail(pending, new ModbusConnectionException("the serial line failed"));
+            ModbusConnectionException failure = new ModbusConnectionException("the serial line failed");
+            failure.initCause(e);
+            core.fail(attempt, failure);
         } finally {
             if (sent && !answered) {
                 unsettled.put(pending.unit, System.nanoTime() + settleNanos());
