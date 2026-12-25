@@ -30,7 +30,7 @@ This guide shows how to exchange data with a Modbus TCP server.
    BigDecimal energy = values.getDecimal(2, IntegerType.UINT32, WordOrder.CDAB, 2);
    ```
 
-   The [data types reference](https://github.com/monindo/modbus-java-common/blob/main/docs/modbus/data-types-reference.md)
+   The [data types reference](https://github.com/monindo/modbus-java-common/blob/main/docs/reference/data-types.md)
    gives all the types and word orders.
 
 5. Write one register.
@@ -46,13 +46,14 @@ This guide shows how to exchange data with a Modbus TCP server.
    client.writeMultipleRegisters(unit, 100, setpoint).toCompletableFuture().join();
    ```
 
-7. Handle failures. A write that ends with a time-out can be done or not done: read the value to know.
+7. Handle failures. `delivery()` tells if the device can have received the write. When it is not `NOT_SENT` and the
+   device did not refuse the write, read the value to know.
 
    ```java
    client.writeSingleRegister(unit, 10, 500).whenComplete((ok, failure) -> {
        if (failure instanceof ModbusExceptionResponse refused) {
            log(refused.exceptionCode());
-       } else if (failure != null) {
+       } else if (failure instanceof ModbusException lost && lost.delivery() != Delivery.NOT_SENT) {
            readBack(unit, 10);
        }
    });
@@ -64,4 +65,6 @@ This guide shows how to exchange data with a Modbus TCP server.
    client.close();
    ```
 
-For the limits and the defaults, read the [client reference](client-reference.md).
+To write and read back in one call, see [Verify a write](verify-a-write.md).
+
+For the limits and the defaults, read the [client reference](../reference/client-api.md).

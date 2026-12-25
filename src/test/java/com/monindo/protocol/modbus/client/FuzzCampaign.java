@@ -12,6 +12,8 @@ import com.monindo.protocol.modbus.codec.ModbusRequest;
 import com.monindo.protocol.modbus.codec.ModbusResponse;
 import com.monindo.protocol.modbus.codec.PduCodec;
 import com.monindo.protocol.modbus.support.Campaign;
+import com.monindo.protocol.modbus.support.TestPki;
+import com.monindo.protocol.modbus.tls.ModbusTls;
 import com.monindo.protocol.modbus.transport.MbapStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -29,12 +31,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import javax.net.ssl.SSLSocket;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * Long fuzz run of a real client against a hostile server. Every stage must complete, with a value or a
- * {@link ModbusException}. It is not part of the build: run it with {@code -Dtest=FuzzCampaign}.
+ * Long fuzz run of a real client against a hostile server, over TCP and over TLS. The TLS server also writes mutated
+ * bytes under its session. Every stage must complete, with a value or a {@link ModbusException}. It is not part of the
+ * build: run it with {@code -Dtest=FuzzCampaign}.
  */
 @Tag("campaign")
 class FuzzCampaign {
@@ -48,15 +52,28 @@ class FuzzCampaign {
     void hostileServer() throws Exception {
         Logger.getLogger("com.monindo.protocol.modbus").setLevel(Level.OFF);
         Campaign campaign = new Campaign("client");
+        ModbusTls serverTls = TestPki.server();
+        ModbusTls clientTls = TestPki.client("operator", "Operator");
         campaign.run((worker, random) -> {
-            try (Hostile server = new Hostile(new Random(random.nextLong()))) {
+            // Every second worker talks TLS.
+            boolean secure = worker % 2 == 1;
+            try (Hostile server = new Hostile(new Random(random.nextLong()), secure ? serverTls : null)) {
                 for (int life = 0; campaign.next(); life++) {
                     ClientTolerance[] flags = life % 2 == 0 ? new ClientTolerance[0] : ClientTolerance.values();
-                    try (ModbusClient client = ModbusClient.tcp("127.0.0.1", server.port())
+                    ModbusClient.Builder builder = ModbusClient.tcp("127.0.0.1", server.port());
+                    if (secure) {
+                        builder.tls(clientTls);
+                    }
+                    try (ModbusClient client = builder
                             .requestTimeout(REQUEST_TIMEOUT).reconnectDelay(Duration.ZERO)
                             .maxInFlight(1 + random.nextInt(4)).readRetries(random.nextInt(2))
                             .tolerate(flags).build()) {
-                        client.connect().toCompletableFuture().get(10, TimeUnit.SECONDS);
+                        try {
+                            client.connect().toCompletableFuture().get(30, TimeUnit.SECONDS);
+                        } catch (ExecutionException e) {
+                            campaign.fail("no connection: " + e.getCause(), new byte[0]);
+                            continue;
+                        }
                         for (int i = 0; i < LIFE && campaign.next(); i++) {
                             await(campaign, call(client, random));
                         }
@@ -130,8 +147,11 @@ class FuzzCampaign {
         private final ServerSocket server = new ServerSocket(0, 16, InetAddress.getLoopbackAddress());
         private final Random random;
 
-        Hostile(Random random) throws IOException {
+        private final ModbusTls tls;
+
+        Hostile(Random random, ModbusTls tls) throws IOException {
             this.random = random;
+            this.tls = tls;
             Thread.ofVirtual().start(() -> {
                 try {
                     while (true) {
@@ -148,19 +168,31 @@ class FuzzCampaign {
             return server.getLocalPort();
         }
 
-        private void serve(Socket socket) {
-            try (socket) {
+        private void serve(Socket raw) {
+            try (raw; Socket socket = secured(raw)) {
                 MbapStream stream = new MbapStream(socket, Duration.ofSeconds(30), Duration.ofSeconds(10));
                 OutputStream out = socket.getOutputStream();
                 for (Mbap.Frame frame = stream.next(); frame != null; frame = stream.next()) {
-                    answer(frame, out);
+                    answer(frame, out, tls == null ? null : raw);
                 }
             } catch (IOException | RuntimeException closed) {
                 // The client closed, or a mutation made the request impossible to answer.
             }
         }
 
-        private synchronized void answer(Mbap.Frame frame, OutputStream out) throws IOException {
+        private Socket secured(Socket raw) throws IOException {
+            if (tls == null) {
+                return raw;
+            }
+            SSLSocket socket = (SSLSocket) tls.context().getSocketFactory()
+                    .createSocket(raw, null, raw.getPort(), true);
+            socket.setUseClientMode(false);
+            socket.setSSLParameters(tls.parameters(false));
+            return socket;
+        }
+
+        /** Answers on the session; {@code under} is the socket below TLS, or null without TLS. */
+        private synchronized void answer(Mbap.Frame frame, OutputStream out, Socket under) throws IOException {
             byte[] pdu = correct(PduCodec.decodeRequest(frame.pdu().toByteArray()));
             int choice = random.nextInt(100);
             if (choice < 2) {
@@ -176,6 +208,10 @@ class FuzzCampaign {
             byte[] bytes = Mbap.encode(frame.header().transactionId(), frame.header().unitId(), pdu);
             if (choice >= 30 && choice < 50) {
                 bytes = Campaign.mutate(random, bytes);
+            }
+            if (under != null && choice >= 90 && choice < 92) {
+                under.getOutputStream().write(Campaign.mutate(random, bytes));
+                under.getOutputStream().flush();
             }
             if (choice >= 50 && choice < 55) {
                 int half = random.nextInt(bytes.length);

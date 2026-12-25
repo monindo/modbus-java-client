@@ -11,6 +11,7 @@ import com.monindo.protocol.modbus.ModbusExceptionResponse;
 import com.monindo.protocol.modbus.ModbusProtocolException;
 import com.monindo.protocol.modbus.UnitId;
 import com.monindo.protocol.modbus.WordOrder;
+import com.monindo.protocol.modbus.client.FakeDevice;
 import com.monindo.protocol.modbus.client.ModbusClient;
 import com.monindo.protocol.modbus.points.Point;
 import com.monindo.protocol.modbus.points.PointValue;
@@ -78,14 +79,14 @@ class PollerTest {
     void plansByUnitTableGapAndLimit() {
         List<Block> blocks = Block.plan(List.of(hr("b", 1), hr("a", 0), hr("c", 4), hr("overlap", 4),
                 Point.inputRegister("i", 2).build(), Point.holdingRegister("u", 2).unit(new UnitId(9)).build()),
-                UNIT, 0);
+                UNIT, 0, 125, 2000);
         assertThat(blocks).extracting(Block::start, Block::quantity).containsExactly(
                 org.assertj.core.groups.Tuple.tuple(0, 2), org.assertj.core.groups.Tuple.tuple(4, 1),
                 org.assertj.core.groups.Tuple.tuple(2, 1), org.assertj.core.groups.Tuple.tuple(2, 1));
-        assertThat(Block.plan(List.of(hr("a", 0), hr("c", 4)), UNIT, 3)).singleElement()
+        assertThat(Block.plan(List.of(hr("a", 0), hr("c", 4)), UNIT, 3, 125, 2000)).singleElement()
                 .extracting(Block::quantity).isEqualTo(5);
         List<Point> many = IntStream.range(0, 130).mapToObj(i -> hr("p" + i, i)).toList();
-        assertThat(Block.plan(many, UNIT, 0)).extracting(Block::quantity).containsExactly(125, 5);
+        assertThat(Block.plan(many, UNIT, 0, 125, 2000)).extracting(Block::quantity).containsExactly(125, 5);
     }
 
     @Test

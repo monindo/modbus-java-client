@@ -4,7 +4,7 @@
 
     <groupId>com.monindo.protocol</groupId>
     <artifactId>modbus-client</artifactId>
-    <version>0.1.3</version>
+    <version>0.2.0</version>
     <packaging>jar</packaging>
 
     <name>modbus-client</name>
@@ -31,7 +31,7 @@
         <connection>scm:git:https://github.com/monindo/modbus-java-client.git</connection>
         <developerConnection>scm:git:https://github.com/monindo/modbus-java-client.git</developerConnection>
         <url>https://github.com/monindo/modbus-java-client</url>
-        <tag>v0.1.3</tag>
+        <tag>v0.2.0</tag>
     </scm>
 
     <properties>
@@ -40,14 +40,14 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <!-- Reproducible builds: fixed entry timestamps in the JAR. -->
-        <project.build.outputTimestamp>2026-12-22T14:55:28Z</project.build.outputTimestamp>
+        <project.build.outputTimestamp>2026-12-25T11:02:17Z</project.build.outputTimestamp>
 
         <!-- Knowledge base used by the KB-backed tests (internal/modbus/knowledge-base-consumption.md). -->
         <modbus.kb.dir>${project.basedir}/../modbus-specs/knowledge-base</modbus.kb.dir>
         <modbus.kb.optional>false</modbus.kb.optional>
 
         <!-- Sibling modules (build order: common, client, server, serial). -->
-        <modbus-common.version>0.1.3</modbus-common.version>
+        <modbus-common.version>0.2.0</modbus-common.version>
         <!-- Test dependencies (test scope only). -->
         <junit.version>6.0.3</junit.version>
         <assertj.version>3.27.7</assertj.version>

@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 
 import com.monindo.protocol.modbus.DiagnosticEvent;
 import com.monindo.protocol.modbus.ModbusConnectionException;
+import com.monindo.protocol.modbus.ModbusException;
 import com.monindo.protocol.modbus.ModbusTimeoutException;
 import com.monindo.protocol.modbus.RegisterValues;
 import com.monindo.protocol.modbus.UnitId;
@@ -17,6 +18,7 @@ import com.monindo.protocol.modbus.serial.SerialSettings;
 import com.monindo.protocol.modbus.support.PipeChannel;
 import com.monindo.protocol.modbus.support.TestPki;
 import com.monindo.protocol.modbus.tls.ModbusTls;
+import com.monindo.protocol.modbus.transport.MbapStream;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -30,10 +32,12 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLSocket;
@@ -477,6 +481,303 @@ class LifecycleTest {
         assertThat(failure(read(client[0]))).isInstanceOf(ModbusConnectionException.class);
         assertThat(opens[0]).isEqualTo(2);
         assertThat(client[0].isConnected()).isFalse();
+    }
+
+    /** The time limit of a write ends while the connection opens again: the write is not sent when it is open. */
+    @Test
+    void aWriteThatTimesOutWhileTheConnectionOpensIsNeverSent() throws Exception {
+        ModbusTls tls = TestPki.server();
+        try (HeldTimers timers = new HeldTimers();
+                ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+                ModbusClient client = ModbusClient.tcp("127.0.0.1", server.getLocalPort())
+                        .tls(TestPki.client("operator", "Operator")).scheduler(timers)
+                        .connectTimeout(Duration.ofSeconds(30)).build()) {
+            server.setSoTimeout(10_000);
+            var connected = client.connect();
+            try (Socket first = server.accept(); SSLSocket secure = handshake(tls, first)) {
+                get(connected);
+            }
+            awaitDisconnected(client);
+            int timer = timers.count();
+            var write = client.writeSingleRegister(UNIT, 0, 1);
+            try (Socket reopened = server.accept()) {
+                timers.fire(timer);
+                assertThat(failure(write)).isInstanceOf(ModbusTimeoutException.class);
+                try (SSLSocket secure = handshake(tls, reopened)) {
+                    var read = read(client);
+                    MbapStream stream = new MbapStream(secure, Duration.ofSeconds(10), Duration.ofSeconds(10));
+                    assertThat(stream.next().pdu().toByteArray()[0]).isEqualTo((byte) 3);
+                    assertThat(read).isNotDone();
+                }
+            }
+        }
+    }
+
+    private static SSLSocket handshake(ModbusTls tls, Socket plain) throws IOException {
+        SSLSocket secure = (SSLSocket) tls.context().getSocketFactory()
+                .createSocket(plain, null, plain.getPort(), true);
+        secure.setUseClientMode(false);
+        secure.setSSLParameters(tls.parameters(false));
+        secure.startHandshake();
+        return secure;
+    }
+
+    private static void awaitDisconnected(ModbusClient client) throws InterruptedException {
+        for (int i = 0; i < 1000 && client.isConnected(); i++) {
+            Thread.sleep(10);
+        }
+        assertThat(client.isConnected()).isFalse();
+    }
+
+    /** Sends and cancels requests until the buffers of the connection are full and the writer is blocked. */
+    private static void blockTheWriter(ModbusClient client) throws InterruptedException {
+        RegisterValues values = RegisterValues.of(new int[123]);
+        for (int i = 0; i < 1500 && client.isConnected(); i++) {
+            List<CompletableFuture<?>> batch = new ArrayList<>();
+            for (int j = 0; j < 16; j++) {
+                batch.add(client.writeMultipleRegisters(UNIT, 0, values).toCompletableFuture());
+            }
+            Thread.sleep(1);
+            batch.forEach(request -> request.cancel(false));
+        }
+    }
+
+    private static ServerSocket smallServer() throws IOException {
+        ServerSocket server = new ServerSocket();
+        server.setReceiveBufferSize(1024);
+        server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+        server.setSoTimeout(10_000);
+        return server;
+    }
+
+    /** A cancelled request can leave its write blocked. The time limit of a later request frees the client. */
+    @Test
+    void aCancelledRequestWhoseWriteIsBlockedDoesNotStopTheClient() throws Exception {
+        try (ServerSocket server = smallServer();
+                ModbusClient client = ModbusClient.tcp("127.0.0.1", server.getLocalPort())
+                        .requestTimeout(Duration.ofSeconds(3)).maxInFlight(16).autoReconnect(false).build()) {
+            get(client.connect());
+            try (Socket peer = server.accept()) {
+                blockTheWriter(client);
+                // It times out, or a slow machine already lost the connection.
+                assertThat(failure(read(client))).isInstanceOf(ModbusException.class);
+                awaitDisconnected(client);
+                assertThat(peer.isClosed()).isFalse();
+            }
+        }
+    }
+
+    private static void sendAndCancel(ScriptedServer server, ModbusClient client, boolean answerLate)
+            throws InterruptedException {
+        var request = read(client);
+        ScriptedServer.Received received = server.next();
+        request.cancel(false);
+        if (answerLate) {
+            received.reply("03020007");
+        }
+    }
+
+    /** An application that always cancels before the time limit still gets a new connection to a silent peer. */
+    @Test
+    void cancelledRequestsWithoutAnswerOpenTheConnectionAgain() throws Exception {
+        Duration limit = Duration.ofSeconds(1);
+        try (ScriptedServer server = new ScriptedServer();
+                ModbusClient client = tcp(server).requestTimeout(limit).build()) {
+            get(client.connect());
+            for (int i = 0; i < 3; i++) {
+                sendAndCancel(server, client, false);
+            }
+            Thread.sleep(limit.plusMillis(100));
+            sendAndCancel(server, client, false);
+            var last = read(client);
+            server.next().reply("03020007");
+            get(last);
+            assertThat(server.connections).hasSize(2);
+        }
+    }
+
+    /** Quick cancels say nothing about the peer, and a late answer shows that it is there. */
+    @Test
+    void cancelledRequestsDoNotCloseAConnectionThatWorks() throws Exception {
+        Duration limit = Duration.ofSeconds(1);
+        try (ScriptedServer server = new ScriptedServer();
+                ModbusClient client = tcp(server).maxInFlight(16).build();
+                ModbusClient slow = tcp(server).requestTimeout(limit).build()) {
+            get(client.connect());
+            for (int i = 0; i < 10; i++) {
+                sendAndCancel(server, client, false);
+            }
+            assertThat(client.isConnected()).isTrue();
+            get(slow.connect());
+            for (int i = 0; i < 3; i++) {
+                sendAndCancel(server, slow, true);
+            }
+            Thread.sleep(limit.plusMillis(100));
+            sendAndCancel(server, slow, true);
+            var last = read(slow);
+            server.next().reply("03020007");
+            get(last);
+            assertThat(server.connections).hasSize(2);
+        }
+    }
+
+    /** The close of a TLS socket waits for a blocked write: it must not stop the time limits, nor close(). */
+    @Test
+    void aBlockedTlsWriteStopsNeitherTheTimeLimitsNorClose() throws Exception {
+        ModbusTls tls = TestPki.server();
+        try (ServerSocket server = smallServer()) {
+            ModbusClient client = ModbusClient.tcp("127.0.0.1", server.getLocalPort())
+                    .tls(TestPki.client("operator", "Operator")).requestTimeout(Duration.ofSeconds(3))
+                    .maxInFlight(16).autoReconnect(false).build();
+            var connected = client.connect();
+            try (Socket peer = server.accept()) {
+                handshake(tls, peer);
+                get(connected);
+                blockTheWriter(client);
+                // It times out, or a slow machine already lost the connection.
+                assertThat(failure(read(client))).isInstanceOf(ModbusException.class);
+                awaitDisconnected(client);
+            }
+            connected = client.connect();
+            try (Socket peer = server.accept()) {
+                handshake(tls, peer);
+                get(connected);
+                blockTheWriter(client);
+                assertThat(CompletableFuture.runAsync(client::close, Thread::startVirtualThread))
+                        .succeedsWithin(Duration.ofSeconds(10));
+            }
+        }
+    }
+
+    /** An unchecked exception while the connection opens fails the request, not the thread that sends. */
+    @Test
+    void anUncheckedFailureOfAReconnectionDoesNotStopTheClient() throws Exception {
+        AtomicBoolean refuse = new AtomicBoolean();
+        ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1) {
+            @Override
+            public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+                if (refuse.get() && unit.toSeconds(delay) == 7) {
+                    throw new RejectedExecutionException("scripted");
+                }
+                return super.schedule(command, delay, unit);
+            }
+        };
+        try (scheduler; ScriptedServer server = new ScriptedServer();
+                ModbusClient client = tcp(server).scheduler(scheduler).connectTimeout(Duration.ofSeconds(7))
+                        .reconnectDelay(Duration.ZERO).build()) {
+            get(client.connect());
+            var first = read(client);
+            server.next().hangUp();
+            assertThat(failure(first)).isInstanceOf(ModbusConnectionException.class);
+            refuse.set(true);
+            assertThat(failure(read(client))).isInstanceOf(ModbusConnectionException.class);
+            refuse.set(false);
+            var last = read(client);
+            server.next().reply("03020007");
+            get(last);
+        }
+    }
+
+    /** A serial line that a test controls: what its open and its write do. */
+    private static final class ScriptedLine implements SerialChannel {
+        private final SerialChannel line;
+        private final Runnable onOpen;
+        private final Runnable onWrite;
+        private int closes;
+
+        ScriptedLine(SerialChannel line, Runnable onOpen, Runnable onWrite) {
+            this.line = line;
+            this.onOpen = onOpen;
+            this.onWrite = onWrite;
+        }
+
+        @Override
+        public void open(SerialSettings settings) throws IOException {
+            onOpen.run();
+            line.open(settings);
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length, Duration timeout) throws IOException {
+            return line.read(buffer, offset, length, timeout);
+        }
+
+        @Override
+        public void write(byte[] data) throws IOException {
+            onWrite.run();
+            line.write(data);
+        }
+
+        @Override
+        public void discardInput() throws IOException {
+            line.discardInput();
+        }
+
+        @Override
+        public void close() {
+            closes++;
+        }
+    }
+
+    /** An unchecked exception of a channel fails the request and closes the line, as an IOException does. */
+    @Test
+    void anUncheckedFailureOfASerialChannelDoesNotStopTheClient() throws Exception {
+        PipeChannel[] line = PipeChannel.pair();
+        AtomicBoolean failOpen = new AtomicBoolean();
+        AtomicBoolean failWrite = new AtomicBoolean(true);
+        List<ScriptedLine> opened = new CopyOnWriteArrayList<>();
+        try (ModbusClient client = ModbusClient.serial(() -> {
+            ScriptedLine next = new ScriptedLine(line[0], () -> failIf(failOpen), () -> failIf(failWrite));
+            opened.add(next);
+            return next;
+        }, SerialMode.RTU, SerialSettings.DEFAULT).requestTimeout(LONG).build()) {
+            get(client.connect());
+            assertThat(failure(read(client))).isInstanceOf(ModbusConnectionException.class);
+            failWrite.set(false);
+            failOpen.set(true);
+            assertThat(failure(read(client))).isInstanceOf(ModbusConnectionException.class);
+            assertThat(opened).hasSize(2).allMatch(channel -> channel.closes == 1);
+            failOpen.set(false);
+            var last = read(client);
+            assertThat(received(line[1])).isEqualTo(rtu("0300000001"));
+            line[1].write(rtu("03020007"));
+            get(last);
+        }
+    }
+
+    private static void failIf(AtomicBoolean condition) {
+        if (condition.get()) {
+            throw new IllegalStateException("scripted");
+        }
+    }
+
+    /** The time limit of a write ends while the line opens again: the write is not sent when it is open. */
+    @Test
+    void aWriteThatTimesOutWhileTheLineOpensIsNeverSent() throws Exception {
+        PipeChannel[] line = PipeChannel.pair();
+        CountDownLatch opening = new CountDownLatch(2);
+        Semaphore mayOpen = new Semaphore(1);
+        try (HeldTimers timers = new HeldTimers(); ModbusClient client = ModbusClient.serial(
+                () -> new ScriptedLine(line[0], () -> {
+                    opening.countDown();
+                    mayOpen.acquireUninterruptibly();
+                }, () -> { }), SerialMode.RTU, SerialSettings.DEFAULT).scheduler(timers).build()) {
+            get(client.connect());
+            line[0].failWrite = true;
+            assertThat(failure(read(client))).isInstanceOf(ModbusConnectionException.class);
+            line[0].failWrite = false;
+            int timer = timers.count();
+            // Another unit: the line does not settle for it.
+            var write = client.writeSingleRegister(new UnitId(2), 0, 1);
+            assertThat(opening.await(10, TimeUnit.SECONDS)).isTrue();
+            timers.fire(timer);
+            assertThat(failure(write)).isInstanceOf(ModbusTimeoutException.class);
+            var read = read(client);
+            mayOpen.release();
+            assertThat(received(line[1])).isEqualTo(rtu("0300000001"));
+            line[1].write(rtu("03020007"));
+            get(read);
+        }
     }
 
     /**

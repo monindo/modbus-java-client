@@ -14,18 +14,26 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 class PendingTest {
 
+    private static final Limits LIMITS = new Limits(Duration.ofMinutes(1), null, 1, Set.of(), false,
+            RegisterWrites.BOTH);
+
+    private static Pending<Object> read(Limits limits) {
+        return new Pending<>(new UnitId(1), new ModbusRequest.ReadHoldingRegisters(0, 1), response -> response, limits,
+                null, null);
+    }
+
     @Test
     @Tag("security")
     @Requirement("SEC-AVAIL-001")
     void whatAnAttemptHoldsIsAlwaysFreedOnce() {
-        Pending<Object> pending = new Pending<>(new UnitId(1), new ModbusRequest.ReadHoldingRegisters(0, 1),
-                response -> response);
+        Pending<Object> pending = read(LIMITS);
         AtomicInteger first = new AtomicInteger();
         AtomicInteger second = new AtomicInteger();
         AtomicInteger late = new AtomicInteger();
@@ -56,6 +64,11 @@ class PendingTest {
             }
 
             @Override
+            public void submitFirst(Pending<?> pending) {
+                submit(pending);
+            }
+
+            @Override
             public void timedOut(Pending<?> pending) {
             }
 
@@ -73,11 +86,10 @@ class PendingTest {
             }
         };
         try (ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor()) {
-            Core core = new Core(new Events(null), 4, Duration.ofMinutes(1), 1, timer, Runnable::run, Set.of(), "tcp",
-                    "192.0.2.1");
+            Core core = new Core(new Events(null), 4, LIMITS, timer, Runnable::run, "tcp", "192.0.2.1");
             List<Pending<?>> seen = new ArrayList<>();
             core.link(new Recording(link, seen));
-            var result = core.submit(new UnitId(1), new ModbusRequest.ReadHoldingRegisters(0, 1), r -> r);
+            var result = core.submit(read(LIMITS));
             Pending.Attempt first = seen.get(0).current();
             core.fail(first, new ModbusConnectionException("lost"));
             core.fail(first, new ModbusTimeoutException("late"));
@@ -89,6 +101,28 @@ class PendingTest {
         }
     }
 
+    /** A cancel or a close can come between the two attempts of a read: nothing stays behind and the read ends. */
+    @Test
+    @Tag("security")
+    @Requirement("SEC-AVAIL-001")
+    void aCancelOrACloseBetweenTwoAttemptsEndsTheRead() {
+        for (boolean close : new boolean[] {false, true}) {
+            try (ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1)) {
+                timer.setRemoveOnCancelPolicy(true);
+                Core core = new Core(new Events(null), 1, LIMITS, timer, Runnable::run, "tcp", "192.0.2.1");
+                List<Pending<?>> seen = new ArrayList<>();
+                core.link(new Recording(null, seen));
+                var result = core.submit(read(LIMITS));
+                // The first attempt frees what it holds just before the second one starts.
+                seen.get(0).onRelease(close ? core::close : () -> result.cancel(false));
+                core.fail(seen.get(0).current(), new ModbusConnectionException("lost"));
+                assertThat(result).isCompletedExceptionally();
+                assertThat(timer.getQueue()).isEmpty();
+                timer.shutdownNow();
+            }
+        }
+    }
+
     private record Recording(Link to, List<Pending<?>> seen) implements Link {
         @Override
         public void connect() {
@@ -97,7 +131,14 @@ class PendingTest {
         @Override
         public void submit(Pending<?> pending) {
             seen.add(pending);
-            to.submit(pending);
+            if (to != null) {
+                to.submit(pending);
+            }
+        }
+
+        @Override
+        public void submitFirst(Pending<?> pending) {
+            submit(pending);
         }
 
         @Override

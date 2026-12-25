@@ -1,6 +1,7 @@
 package com.monindo.protocol.modbus.client;
 
 import com.monindo.protocol.modbus.CoilValues;
+import com.monindo.protocol.modbus.Delivery;
 import com.monindo.protocol.modbus.ModbusExceptionResponse;
 import com.monindo.protocol.modbus.ModbusProtocolException;
 import com.monindo.protocol.modbus.RegisterValues;
@@ -45,7 +46,7 @@ final class Replies {
         if (sameAddress(request, response)) {
             return verdict(response, ClientTolerance.WRITE_ECHO_MISMATCH, tolerances);
         }
-        throw new ModbusProtocolException("the response does not agree with the request");
+        throw new ModbusProtocolException("the response does not agree with the request", Delivery.ANSWERED, null);
     }
 
     private static Verdict verdict(ModbusResponse response, ClientTolerance needed, Set<ClientTolerance> tolerances) {

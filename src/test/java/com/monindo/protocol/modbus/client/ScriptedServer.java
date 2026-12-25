@@ -91,8 +91,13 @@ final class ScriptedServer implements AutoCloseable {
         return received;
     }
 
+    /** The next request, or {@code null} if none comes. */
+    Received poll() throws InterruptedException {
+        return requests.poll(200, TimeUnit.MILLISECONDS);
+    }
+
     boolean silent() throws InterruptedException {
-        return requests.poll(200, TimeUnit.MILLISECONDS) == null;
+        return poll() == null;
     }
 
     @Override

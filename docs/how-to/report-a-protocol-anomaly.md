@@ -64,7 +64,7 @@ The address of the device is not in the line: the client writes `192.0.2.10` or 
 Numbers stay in the frames, such as register addresses and values. If one of them must stay private, do not send the
 line. Do not change the line: the maintainers check it against its hash.
 
-The [report format](https://github.com/monindo/modbus-java-common/blob/main/docs/modbus/anomaly-reports.md) lists
+The [report format](https://github.com/monindo/modbus-java-common/blob/main/docs/reference/anomaly-reports.md) lists
 every field.
 
 ## Open the issue

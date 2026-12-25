@@ -1,6 +1,7 @@
 package com.monindo.protocol.modbus.client;
 
 import com.monindo.protocol.modbus.DecodeException;
+import com.monindo.protocol.modbus.Delivery;
 import com.monindo.protocol.modbus.DeviceIdentification;
 import com.monindo.protocol.modbus.DiagnosticEvent;
 import com.monindo.protocol.modbus.ExceptionCode;
@@ -19,6 +20,7 @@ import com.monindo.protocol.modbus.transport.AnomalyReports;
 import com.monindo.protocol.modbus.transport.Events;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -39,12 +41,11 @@ final class Core {
     private static final int CALLBACK_HEADROOM = 16;
 
     final Events events;
-    final Set<ClientTolerance> tolerances;
+    /** The settings of the client: they apply to a unit without its own. */
+    final Limits limits;
     private final int maxUnfinished;
     private final AtomicInteger unfinished = new AtomicInteger();
     private final Semaphore slots;
-    private final Duration requestTimeout;
-    private final int readRetries;
     private final ScheduledExecutorService scheduler;
     private final Executor callbacks;
     private final Set<Pending<?>> live = ConcurrentHashMap.newKeySet();
@@ -57,81 +58,127 @@ final class Core {
     private volatile Link link;
     private volatile boolean closed;
 
-    Core(Events events, int maxPending, Duration requestTimeout, int readRetries, ScheduledExecutorService scheduler,
-            Executor callbacks, Set<ClientTolerance> tolerances, String transport, String address) {
-        this.tolerances = tolerances;
+    Core(Events events, int maxPending, Limits limits, ScheduledExecutorService scheduler, Executor callbacks,
+            String transport, String address) {
+        this.limits = limits;
         this.transport = transport;
         this.address = address;
         events.anomalyIdentities(identities::get);
         this.events = events;
         this.slots = new Semaphore(maxPending);
         this.maxUnfinished = maxPending + CALLBACK_HEADROOM;
-        this.requestTimeout = requestTimeout;
-        this.readRetries = readRetries;
         this.scheduler = scheduler;
         this.callbacks = callbacks;
-    }
-
-    Duration requestTimeout() {
-        return requestTimeout;
     }
 
     void link(Link link) {
         this.link = link;
     }
 
-    <T> CompletableFuture<T> submit(UnitId unit, ModbusRequest request, Function<ModbusResponse, T> map) {
-        Pending<T> pending = new Pending<>(unit, request, map);
-        if (closed) {
-            return CompletableFuture.failedFuture(new ModbusConnectionException("the client is closed"));
+    <T> CompletableFuture<T> submit(Pending<T> pending) {
+        UnitId unit = pending.unit;
+        if (isOver(pending)) {
+            return CompletableFuture.failedFuture(new ModbusConnectionException(whyOver(), Delivery.NOT_SENT));
         }
         if (unfinished.get() >= maxUnfinished) {
-            events.emit(DiagnosticEvent.Type.OVERLOAD, "", "too many callbacks did not return");
+            events.emit(DiagnosticEvent.Type.OVERLOAD, unit, "", "too many callbacks did not return");
             return CompletableFuture.failedFuture(new ModbusOverloadException("too many callbacks did not return"));
         }
         if (!slots.tryAcquire()) {
-            events.emit(DiagnosticEvent.Type.OVERLOAD, "", "too many pending requests [builder: maxPendingRequests]");
+            events.emit(DiagnosticEvent.Type.OVERLOAD, unit, "",
+                    "too many pending requests [builder: maxPendingRequests]");
             return CompletableFuture.failedFuture(new ModbusOverloadException("too many pending requests"));
         }
         live.add(pending);
-        pending.retriesLeft.set(isRead(request) ? readRetries : 0);
+        pending.retriesLeft.set(isRead(pending.request) ? pending.limits.readRetries() : 0);
         pending.result.whenComplete((value, failure) -> {
             // Only a cancellation by the application reaches this before the request is done.
             if (pending.done.compareAndSet(false, true)) {
                 link.abandon(pending);
                 cleanUp(pending);
+                pending.followed();
                 slots.release();
             }
         });
-        events.request();
-        start(pending);
-        if (closed) {
-            fail(pending, new ModbusConnectionException("the client is closed"));
-        }
+        events.request(unit);
+        start(pending, false);
         return pending.result;
     }
 
-    private void start(Pending<?> pending) {
-        pending.deadline = System.nanoTime() + requestTimeout.toNanos();
+    /** A user that closed does not stop the others. */
+    private boolean isOver(Pending<?> pending) {
+        return closed || pending.owner != null && pending.owner.isClosed();
+    }
+
+    private String whyOver() {
+        return closed ? "the client is closed" : "this user of the line is closed";
+    }
+
+    private void start(Pending<?> pending, boolean first) {
+        long limit = pending.limits.requestTimeout().toNanos();
+        pending.deadline = System.nanoTime() + limit;
+        pending.limit(pending.limits.requestTimeout(), "");
         Pending.Attempt attempt = pending.current();
-        try {
-            pending.timer = scheduler.schedule(() -> expire(attempt), requestTimeout.toNanos(), TimeUnit.NANOSECONDS);
-        } catch (RejectedExecutionException e) {
-            fail(pending, new ModbusConnectionException("the scheduler does not take tasks"));
+        if (!schedule(attempt, limit)) {
             return;
         }
-        link.submit(pending);
+        if (pending.done.get()) {
+            // It was cancelled between two attempts: free what this attempt took.
+            cleanUp(pending);
+            return;
+        }
+        if (first) {
+            link.submitFirst(pending);
+        } else {
+            link.submit(pending);
+        }
+        if (isOver(pending)) {
+            // close() can have missed it between two attempts.
+            lost(pending.current(), whyOver(), null);
+        }
+    }
+
+    /** The task only starts a thread: the timer can be the one of all clients, and the end of a request can block. */
+    private boolean schedule(Pending.Attempt attempt, long nanos) {
+        try {
+            attempt.timer(scheduler.schedule(() -> {
+                Thread.ofVirtual().name("modbus-client-timeout").start(() -> expire(attempt));
+            }, nanos, TimeUnit.NANOSECONDS));
+            return true;
+        } catch (RejectedExecutionException e) {
+            lost(attempt, "the scheduler does not take tasks", e);
+            return false;
+        }
+    }
+
+    /** The last byte of an attempt left: the time of the unit to answer starts now. */
+    void sent(Pending.Attempt attempt) {
+        Pending<?> pending = attempt.pending();
+        Duration limit = pending.limits.responseTimeout();
+        if (limit != null && limit.toNanos() < pending.remainingNanos()) {
+            pending.deadline = System.nanoTime() + limit.toNanos();
+            pending.limit(limit, " after the request");
+            schedule(attempt, limit.toNanos());
+        }
+    }
+
+    /** Ends an attempt because the way to the device failed. The failure tells if the request can have arrived. */
+    void lost(Pending.Attempt attempt, String message, Throwable cause) {
+        ModbusConnectionException failure = new ModbusConnectionException(message, attempt.stop());
+        if (cause != null) {
+            failure.initCause(cause);
+        }
+        fail(attempt, failure);
     }
 
     private void expire(Pending.Attempt attempt) {
         Pending<?> pending = attempt.pending();
         if (attempt.isCurrent()) {
-            events.emit(DiagnosticEvent.Type.TIMEOUT, "", "no answer to function "
+            Delivery delivery = attempt.stop();
+            events.emit(DiagnosticEvent.Type.TIMEOUT, pending.unit, "", "no answer to function "
                     + pending.request.functionCode().value());
             link.timedOut(pending);
-            String cause = pending.discarded;
-            fail(attempt, new ModbusTimeoutException("no answer within " + requestTimeout.toMillis() + " ms"
-                    + (cause == null ? "" : "; a response was discarded: " + cause)));
+            fail(attempt, pending.timeout(delivery));
         }
     }
 
@@ -141,63 +188,89 @@ final class Core {
      * @return {@code true} if it is a valid answer of this request, an exception response included
      */
     <T> boolean answered(Pending<T> pending, byte[] pdu) {
+        Pending.Attempt attempt = pending.current();
+        Set<ClientTolerance> tolerances = pending.limits.tolerances();
         try {
             byte[] used = pdu;
             byte[] trimmed = Padding.trimResponse(pdu);
             if (trimmed.length < pdu.length && tolerances.contains(ClientTolerance.TRAILING_BYTES)) {
-                events.tolerated("", "bytes after the end of the response", ClientTolerance.TRAILING_BYTES);
+                events.tolerated(pending.unit, "", "bytes after the end of the response", ClientTolerance.TRAILING_BYTES);
                 used = trimmed;
             }
             byte[] decoded = used;
             Replies.Verdict verdict = Replies.check(pending.request, events.decoding(
-                    () -> PduCodec.decodeResponse(decoded, pending.request.functionCode()), "",
+                    () -> PduCodec.decodeResponse(decoded, pending.request.functionCode()), pending.unit, "",
                     e -> evidence(AnomalyReports.Stage.PDU, pending, null, AnomalyReports.libraryFrames(e),
                             response(pdu))), tolerances);
             if (verdict.response() == null) {
-                String detail = events.anomaly(DiagnosticEvent.Type.UNEXPECTED_REPLY, "",
+                String detail = events.anomaly(DiagnosticEvent.Type.UNEXPECTED_REPLY, pending.unit, "",
                         fault(verdict.tolerance()) + " (function " + pending.request.functionCode().value() + ")",
                         verdict.tolerance(), () -> evidence(AnomalyReports.Stage.EXCHANGE, pending, null, List.of(),
                                 response(pdu)));
-                fail(pending, new ModbusProtocolException(detail + " " + Events.hint(verdict.tolerance())));
+                fail(pending, new ModbusProtocolException(detail + " " + Events.hint(verdict.tolerance()),
+                        Delivery.ANSWERED, verdict.tolerance().name()));
                 return false;
             }
             if (verdict.response() instanceof ModbusResponse.ReadDeviceIdentification read) {
                 remember(pending.unit, read.identification());
             }
             if (verdict.tolerance() != null) {
-                events.tolerated("", "response to function " + pending.request.functionCode().value(),
+                events.tolerated(pending.unit, "", "response to function " + pending.request.functionCode().value(),
                         verdict.tolerance());
+            }
+            if (pending.startReadBack(attempt)) {
+                events.success(pending.unit);
+                readBack(pending);
+                return true;
             }
             T value = pending.map.apply(verdict.response());
             if (end(pending)) {
-                events.success();
+                events.success(pending.unit);
                 complete(() -> pending.result.complete(value));
             }
             return true;
+        } catch (WriteNotVerifiedException e) {
+            events.success(pending.unit);
+            if (end(pending)) {
+                complete(() -> pending.result.completeExceptionally(e));
+            }
+            return true;
         } catch (ModbusExceptionResponse e) {
-            events.exception(e.exceptionCode().value());
+            events.exception(pending.unit, e.exceptionCode().value());
             fail(pending, e);
             return true;
         } catch (DecodeException e) {
             if (paddingIsTheFault(pending, pdu)) {
-                String detail = events.anomaly(DiagnosticEvent.Type.MALFORMED_FRAME, "",
+                String detail = events.anomaly(DiagnosticEvent.Type.MALFORMED_FRAME, pending.unit, "",
                         "bytes after the end of the response", ClientTolerance.TRAILING_BYTES,
                         () -> evidence(AnomalyReports.Stage.PDU, pending, DecodeException.Reason.TRAILING_BYTES,
                                 List.of(), response(pdu)));
-                fail(pending, DecodeException.of(e.reason(), detail + " "
-                        + Events.hint(ClientTolerance.TRAILING_BYTES), pdu));
+                fail(pending, DecodeException.tolerable(e.reason(), detail + " "
+                        + Events.hint(ClientTolerance.TRAILING_BYTES), pdu, ClientTolerance.TRAILING_BYTES.name()));
             } else {
-                String detail = events.anomaly(DiagnosticEvent.Type.MALFORMED_FRAME, "", e.getMessage(), null,
+                String detail = events.anomaly(DiagnosticEvent.Type.MALFORMED_FRAME, pending.unit, "",
+                        e.getMessage(), null,
                         () -> evidence(AnomalyReports.Stage.PDU, pending, e.reason(), List.of(), response(pdu)));
                 fail(pending, withReport(e, detail, pdu));
             }
             return false;
         } catch (ModbusProtocolException e) {
-            String detail = events.anomaly(DiagnosticEvent.Type.UNEXPECTED_REPLY, "", e.getMessage(), null,
+            String detail = events.anomaly(DiagnosticEvent.Type.UNEXPECTED_REPLY, pending.unit, "",
+                    e.getMessage(), null,
                     () -> evidence(AnomalyReports.Stage.EXCHANGE, pending, null, List.of(), response(pdu)));
-            fail(pending, detail.equals(e.getMessage()) ? e : new ModbusProtocolException(detail));
+            fail(pending, detail.equals(e.getMessage()) ? e
+                    : new ModbusProtocolException(detail, Delivery.ANSWERED, null));
             return false;
         }
+    }
+
+    /** Sends the read-back of a confirmed write, before any request that waits. */
+    private void readBack(Pending<?> pending) {
+        cleanUp(pending);
+        live.add(pending);
+        events.request(pending.unit);
+        start(pending, true);
+        pending.followed();
     }
 
     /** A received PDU, as a frame of an anomaly report. */
@@ -216,7 +289,7 @@ final class Core {
         return pending == null
                 ? new AnomalyReports.Evidence(stage, transport, address, -1, reason, stack, List.of(received))
                 : new AnomalyReports.Evidence(stage, transport, address, pending.unit.value(), reason, stack,
-                        List.of(new AnomalyReports.Frame(false, false, pending.pdu), received));
+                        List.of(new AnomalyReports.Frame(false, false, pending.pdu()), received));
     }
 
     /** The same decode failure, with the report id that {@code detail} adds to its message. */
@@ -257,7 +330,7 @@ final class Core {
 
     private boolean paddingIsTheFault(Pending<?> pending, byte[] pdu) {
         byte[] trimmed = Padding.trimResponse(pdu);
-        if (trimmed.length == pdu.length || tolerances.contains(ClientTolerance.TRAILING_BYTES)) {
+        if (trimmed.length == pdu.length || pending.limits.tolerances().contains(ClientTolerance.TRAILING_BYTES)) {
             return false;
         }
         try {
@@ -271,7 +344,7 @@ final class Core {
     /** Ends a broadcast, which has no answer. */
     <T> void broadcastSent(Pending<T> pending) {
         if (end(pending)) {
-            events.success();
+            events.success(pending.unit);
             complete(() -> pending.result.complete(null));
         }
     }
@@ -288,23 +361,25 @@ final class Core {
     void fail(Pending.Attempt attempt, ModbusException failure) {
         Pending<?> pending = attempt.pending();
         boolean transport = failure instanceof ModbusTimeoutException || failure instanceof ModbusConnectionException;
-        if (transport && !closed && pending.attempt.get() != attempt.number()) {
+        boolean over = isOver(pending);
+        if (transport && !over && pending.attempt.get() != attempt.number()) {
             return;
         }
-        if (transport && !closed && !pending.done.get() && pending.retriesLeft.get() > 0) {
+        if (transport && !over && !pending.done.get() && pending.retriesLeft.get() > 0) {
             // Only one of two failures of the same attempt sends the request again.
             if (!pending.attempt.compareAndSet(attempt.number(), attempt.number() + 1)) {
                 return;
             }
             pending.retriesLeft.decrementAndGet();
-            events.emit(DiagnosticEvent.Type.RETRY, "", "read sent again");
+            events.emit(DiagnosticEvent.Type.RETRY, pending.unit, "", "read sent again");
             cleanUp(pending);
             live.add(pending);
-            start(pending);
+            start(pending, false);
             return;
         }
         if (end(pending)) {
-            complete(() -> pending.result.completeExceptionally(failure));
+            ModbusException shown = pending.shown(failure);
+            complete(() -> pending.result.completeExceptionally(shown));
         }
     }
 
@@ -313,13 +388,12 @@ final class Core {
             return false;
         }
         cleanUp(pending);
+        pending.followed();
         return true;
     }
 
     private void cleanUp(Pending<?> pending) {
-        if (pending.timer != null) {
-            pending.timer.cancel(false);
-        }
+        pending.cancelTimer();
         live.remove(pending);
         pending.release();
     }
@@ -351,9 +425,22 @@ final class Core {
 
     void close() {
         closed = true;
-        for (Pending<?> pending : live) {
-            fail(pending, new ModbusConnectionException("the client is closed"));
-        }
+        end(live);
+    }
+
+    /** Fails the requests of one user, those in flight included. The others go on. */
+    void close(Owner owner) {
+        owner.close();
+        end(live.stream().filter(pending -> pending.owner == owner).toList());
+    }
+
+    /**
+     * Fails requests. First it forbids to send all of them: the end of one that is in flight makes room for the next one,
+     * which must not leave now.
+     */
+    private void end(Collection<Pending<?>> requests) {
+        requests.forEach(pending -> pending.current().stop());
+        requests.forEach(pending -> lost(pending.current(), whyOver(), null));
     }
 
     private static boolean isRead(ModbusRequest request) {

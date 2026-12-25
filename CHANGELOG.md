@@ -3,6 +3,46 @@
 The changes in each released version of this library, the most recent first. Each version also has a release page on
 GitHub, with how to get the files and how to verify them.
 
+## 0.2.0 - 2026-12-25
+
+- Units: `client.unit(…)` returns a `ModbusUnit`. `UnitOptions` sets its response time limit, read retries, tolerances and
+  write functions. The view reads and writes points.
+- Writes: `writeVerified` writes a point once, then reads it back. If the device holds another value, or the read fails, it
+  gives a `WriteNotVerifiedException`.
+- Writes: `RegisterWrites` is for a device that has only function 06 or only function 16. It applies to the writes of
+  points.
+- Writes: a point that is one bit of a register is written with function 22. This is off until you set `maskWrite(true)`.
+- Reads: a `ReadPlan` groups up to 10,000 points in few requests. You set the largest gap, the largest request, and the
+  addresses where a request must stop.
+- Poller: `Poller.of(ModbusUnit)` uses the settings of a unit. `maxBlock` limits the size of a request.
+- Poller, behaviour: after a time-out or an exception 0A or 0B, the unit gets no more requests in that cycle. Set
+  `stopWhenSilent(false)` for the earlier behaviour.
+- Poller, behaviour: `Poller.read` returns the samples in the order of the points that you gave. `Sample` has two more
+  components, and the earlier constructor stays.
+- Serial line: `SerialLines` shares one port between several users, each with its own lease. It refuses a user that asks
+  for other line settings.
+- Serial line: new settings are `silenceBeforeRequest`, and `localEcho` for an adapter that returns the bytes that it
+  sends.
+- Serial line, behaviour: RTU refuses 7 data bits with an `IllegalArgumentException`. A serial line now uses one platform
+  thread.
+- Connection: `responseTimeout` starts when the request is sent. `addressResolver` gives the address of a TCP server.
+- Connection, behaviour: the delay before a reconnection has a random part of 0.2 by default. Set it with
+  `reconnectJitter`.
+- Connection, behaviour: with `autoReconnect`, the next request tries again after a first `connect()` that failed.
+- Failures: they tell if the request was sent and what came back. `ModbusClient.await(…)` throws the `ModbusException`
+  itself.
+- Statistics and events now name the unit.
+- Security: a write that was cancelled or timed out while the connection opened is not sent. A write that waits when the
+  client closes is not sent.
+- Correction: the blocked write of a cancelled request no longer stops the client. `close()` no longer waits for it with
+  TLS.
+- Correction: an unchecked exception of a serial channel or of a reconnection fails the request. Before, it could stop the
+  client.
+- Correction: cancelled requests that get no answer now count when the client looks for a silent connection.
+- Tests: Modbus/TCP Security is now tested with two third-party products, simonvetter/modbus 1.6.4 and OpenSSL 3.5.10.
+- Documentation: the pages have a new structure and new addresses. There is a new tutorial, and there are guides for the
+  new functions.
+
 ## 0.1.3 - 2026-12-22
 
 - New package `com.monindo.protocol.modbus.client.poll`. `Poller` reads points on a schedule, with one period for each
@@ -19,7 +59,6 @@ GitHub, with how to get the files and how to verify them.
 - The issue form for protocol anomalies also accepts a probe report of the `modbus` command-line tool.
 - The library is now published in the Maven repository https://maven.monindo.com. Add this repository to your build.
 - The README links to the API documentation and the SBOM, and tells how to verify a file.
-- The README announces a commercial licence, available from February 2027. This release is under AGPL-3.0-only.
 
 ## 0.1.2 - 2026-12-19
 

@@ -37,7 +37,15 @@ ModbusClient client = ModbusClient.tcp("10.0.0.7")
         .build();
 ```
 
-Use one client for the faulty device. Keep the other clients strict.
+When several units share a client, accept the fault for one unit. The others stay strict.
+
+```java
+ModbusUnit faulty = client.unit(new UnitId(3),
+        UnitOptions.builder().tolerate(ClientTolerance.EXTRA_DATA).build());
+```
+
+An application can find the tolerance without the text of the log:
+`ClientTolerance.accepting(failure)` gives it, or nothing. Ask a person before you accept a fault.
 
 ## Check that it is used
 
@@ -52,4 +60,4 @@ modbus FAULT_TOLERATED 10.0.0.7:502: accepted by ClientTolerance.UNIT_ID_MISMATC
 `WRITE_ECHO_MISMATCH` completes a write although the device confirms another value. Read the value back if it
 matters.
 
-The meaning of each tolerance is in the [client reference](client-reference.md#tolerances).
+The meaning of each tolerance is in the [client reference](../reference/client-api.md#tolerances).

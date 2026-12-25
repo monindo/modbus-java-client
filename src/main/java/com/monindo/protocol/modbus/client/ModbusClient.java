@@ -6,12 +6,14 @@ import com.monindo.protocol.modbus.CommEventCounter;
 import com.monindo.protocol.modbus.CommEventLog;
 import com.monindo.protocol.modbus.DataBytes;
 import com.monindo.protocol.modbus.DecodeException;
+import com.monindo.protocol.modbus.Delivery;
 import com.monindo.protocol.modbus.DeviceIdentification;
 import com.monindo.protocol.modbus.DiagnosticListener;
 import com.monindo.protocol.modbus.FileRecord;
 import com.monindo.protocol.modbus.FileReference;
 import com.monindo.protocol.modbus.FunctionCode;
 import com.monindo.protocol.modbus.ModbusConnectionException;
+import com.monindo.protocol.modbus.ModbusException;
 import com.monindo.protocol.modbus.ModbusExceptionResponse;
 import com.monindo.protocol.modbus.ModbusOverloadException;
 import com.monindo.protocol.modbus.ModbusProtocolException;
@@ -19,8 +21,7 @@ import com.monindo.protocol.modbus.ModbusTimeoutException;
 import com.monindo.protocol.modbus.RegisterValues;
 import com.monindo.protocol.modbus.Statistics;
 import com.monindo.protocol.modbus.UnitId;
-import com.monindo.protocol.modbus.codec.ModbusRequest;
-import com.monindo.protocol.modbus.codec.ModbusResponse;
+import com.monindo.protocol.modbus.UnitStatistics;
 import com.monindo.protocol.modbus.serial.SerialChannel;
 import com.monindo.protocol.modbus.serial.SerialMode;
 import com.monindo.protocol.modbus.serial.SerialSettings;
@@ -35,14 +36,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -57,10 +59,11 @@ import java.util.function.Supplier;
  *       {@link #serial(Supplier, SerialMode, SerialSettings) serial}. Set the {@link Builder}, then call
  *       {@link Builder#build()}. The client opens nothing yet.</li>
  *   <li>Call {@link #connect()} and wait for its stage. A request before that fails at once with a
- *       {@link ModbusConnectionException}.</li>
+ *       {@link ModbusConnectionException}. If the connection cannot be opened, the next request tries again.</li>
  *   <li>Send requests. When the connection is lost, the next request opens it again, unless
  *       {@link Builder#autoReconnect(boolean)} turned this off. On TCP, after three requests in a row without an
- *       answer, the client also opens the connection again.</li>
+ *       answer, the client also opens the connection again.
+ *       A cancelled request counts when its time limit is over and the server sent nothing after the cancel.</li>
  *   <li>Call {@link #close()}. The pending requests fail, and the client cannot be used again.</li>
  * </ol>
  *
@@ -129,7 +132,12 @@ import java.util.function.Supplier;
  *   </tbody>
  * </table>
  *
- * <p>{@code join()} wraps the failure in a {@link java.util.concurrent.CompletionException}, and so does a
+ * <p>{@link ModbusException#delivery()} tells if the request can have reached the device.
+ * {@link ModbusTimeoutException#received()} tells what arrived in place of the answer, and
+ * {@link ClientTolerance#accepting(Throwable)} which tolerance accepts the fault.
+ *
+ * <p>In code that is not asynchronous, {@link #await(CompletionStage) await} waits for a stage and throws the exception
+ * itself. {@code join()} wraps the failure in a {@link java.util.concurrent.CompletionException}, and so does a
  * dependent stage such as {@code thenApply}: take the cause. To cancel a request, cancel
  * {@code stage.toCompletableFuture()}.
  * {@snippet class=JavadocSnippetsTest region=asynchronous}
@@ -144,6 +152,12 @@ import java.util.function.Supplier;
  * The client sends all other functions once, as writes: also 08, 11, 12, 23, other MEI types of 43, and the custom
  * functions.
  *
+ * <h2 id="units">Units</h2>
+ * {@link #unit(UnitId, UnitOptions)} gives a view of one unit with its own time limit, retries, tolerances and
+ * {@linkplain RegisterWrites write functions}. The view has the operations of the client without the unit argument. It also reads and writes
+ * {@linkplain com.monindo.protocol.modbus.points.Point points}, and can check a write with a read-back:
+ * {@link ModbusUnit#writeVerified}. When several parts of an application share a serial port, use {@link SerialLines}.
+ *
  * <h2 id="threads">Threads</h2>
  * The class is thread-safe: several threads can send requests at the same time. On TCP, at most
  * {@link Builder#maxInFlight(int)} requests wait for their answer on the connection; on a serial line, one. The other
@@ -153,6 +167,10 @@ import java.util.function.Supplier;
  * new virtual thread for each completion. Dependent actions, such as {@code thenApply}, run on these threads, so a
  * slow action does not delay the client. Callbacks that do not return hold resources: when the pending limit plus
  * 16 did not return, new requests fail with a {@link ModbusOverloadException}.
+ *
+ * <p>A TCP client uses virtual threads only. A client of a serial line has one platform thread, because a serial channel
+ * can block in native code. All clients of the process share one daemon timer thread for the time limits. It ends when no
+ * client had a time limit for 10 seconds, so it does not keep the class loader of a stopped application.
  *
  * @spec https://www.modbus.org/file/secure/modbusprotocolspecification.pdf
  *       MODBUS Application Protocol Specification V1.1b3
@@ -168,15 +186,14 @@ public final class ModbusClient implements AutoCloseable {
     private final Core core;
     private final Link link;
     private final boolean serial;
-    private final ScheduledExecutorService ownScheduler;
+    private final boolean autoReconnect;
     private final ExecutorService ownCallbacks;
     private volatile boolean started;
 
     private ModbusClient(Builder b) {
-        ownScheduler = b.scheduler == null ? newScheduler() : null;
         ownCallbacks = b.callbacks == null ? Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("modbus-client-callback-", 0).factory()) : null;
-        ScheduledExecutorService scheduler = b.scheduler == null ? ownScheduler : b.scheduler;
+        ScheduledExecutorService scheduler = b.scheduler == null ? SharedTimer.INSTANCE : b.scheduler;
         Executor callbacks = b.callbacks == null ? ownCallbacks : b.callbacks;
         Events events = new Events(b.listener);
         if (b.anomalyReports) {
@@ -184,21 +201,16 @@ public final class ModbusClient implements AutoCloseable {
         }
         serial = b.channels != null;
         String transport = serial ? b.mode.name().toLowerCase(Locale.ROOT) : b.tls == null ? "tcp" : "tls";
-        core = new Core(events, b.maxPending, b.requestTimeout, b.readRetries, scheduler, callbacks,
-                Set.copyOf(b.tolerances), transport, AnomalyReports.address(serial ? null : b.host, b.port));
+        Limits limits = new Limits(b.requestTimeout, b.responseTimeout, b.readRetries, b.tolerances, b.maskWrite,
+                b.registerWrites);
+        autoReconnect = b.autoReconnect;
+        core = new Core(events, b.maxPending, limits, scheduler, callbacks, transport, AnomalyReports.address(serial ? null : b.host, b.port));
         link = serial
-                ? new SerialClientLink(core, b.channels, b.mode, b.settings, b.frameSilence, b.asciiGap, b.turnaround,
-                        b.autoReconnect)
+                ? new SerialClientLink(core, b.channels, new SerialClientLink.Settings(b.mode, b.settings,
+                        b.frameSilence, b.asciiGap, b.turnaround, b.beforeRequest, b.localEcho, b.autoReconnect))
                 : new TcpLink(core, b.host, b.port, b.tls, b.connectTimeout, b.requestTimeout, b.reconnectDelay,
-                        b.autoReconnect, b.maxInFlight, scheduler);
+                        b.jitter, b.resolver, b.autoReconnect, b.maxInFlight, scheduler);
         core.link(link);
-    }
-
-    private static ScheduledExecutorService newScheduler() {
-        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1,
-                Thread.ofPlatform().daemon().name("modbus-client-timer").factory());
-        executor.setRemoveOnCancelPolicy(true);
-        return executor;
     }
 
     /**
@@ -246,6 +258,8 @@ public final class ModbusClient implements AutoCloseable {
      * @param mode     RTU or ASCII, as the devices use
      * @param settings the line settings of the devices
      * @return a new builder
+     * @throws IllegalArgumentException if the mode is RTU and the settings have 7 data bits: an RTU frame uses all 8
+     *                                  bits of a byte
      */
     public static Builder serial(Supplier<? extends SerialChannel> channels, SerialMode mode,
             SerialSettings settings) {
@@ -253,12 +267,19 @@ public final class ModbusClient implements AutoCloseable {
         b.channels = Objects.requireNonNull(channels, "channels");
         b.mode = Objects.requireNonNull(mode, "mode");
         b.settings = Objects.requireNonNull(settings, "settings");
+        if (mode == SerialMode.RTU && settings.dataBits() != 8) {
+            throw new IllegalArgumentException("RTU needs 8 data bits, not " + settings.dataBits()
+                    + ": a frame uses all the bits of a byte");
+        }
         return b;
     }
 
     /**
      * Opens the connection or the line. The client opens no socket and no port before this call. Call it once,
      * before the first request.
+     *
+     * <p>A device that is off when the application starts is a normal case: if the connection cannot be opened, the next
+     * request tries again, as after a loss. {@link Builder#autoReconnect(boolean)} turns this off.
      *
      * @return a stage that completes when the connection is open, or fails with a
      *         {@link ModbusConnectionException} if it cannot be opened or if the client is closed; its cause, if there
@@ -267,7 +288,8 @@ public final class ModbusClient implements AutoCloseable {
     public CompletionStage<Void> connect() {
         CompletableFuture<Void> result = new CompletableFuture<>();
         if (core.isClosed()) {
-            result.completeExceptionally(new ModbusConnectionException("the client is closed"));
+            result.completeExceptionally(new ModbusConnectionException("the client is closed",
+                    Delivery.NOT_SENT));
             return result;
         }
         Thread.startVirtualThread(() -> {
@@ -276,7 +298,8 @@ public final class ModbusClient implements AutoCloseable {
                 started = true;
                 result.complete(null);
             } catch (IOException | RuntimeException e) {
-                ModbusConnectionException failure = new ModbusConnectionException("cannot connect");
+                started |= autoReconnect;
+                ModbusConnectionException failure = new ModbusConnectionException("cannot connect", Delivery.NOT_SENT);
                 failure.initCause(e);
                 result.completeExceptionally(failure);
             }
@@ -315,8 +338,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<CoilValues> readCoils(UnitId unit, int address, int quantity) {
-        return read(unit, new ModbusRequest.ReadCoils(address, quantity),
-                r -> ((ModbusResponse.ReadCoils) r).values());
+        return unit(unit).readCoils(address, quantity);
     }
 
     /**
@@ -331,8 +353,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<CoilValues> readDiscreteInputs(UnitId unit, int address, int quantity) {
-        return read(unit, new ModbusRequest.ReadDiscreteInputs(address, quantity),
-                r -> ((ModbusResponse.ReadDiscreteInputs) r).values());
+        return unit(unit).readDiscreteInputs(address, quantity);
     }
 
     /**
@@ -347,8 +368,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<RegisterValues> readHoldingRegisters(UnitId unit, int address, int quantity) {
-        return read(unit, new ModbusRequest.ReadHoldingRegisters(address, quantity),
-                r -> ((ModbusResponse.ReadHoldingRegisters) r).values());
+        return unit(unit).readHoldingRegisters(address, quantity);
     }
 
     /**
@@ -363,8 +383,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<RegisterValues> readInputRegisters(UnitId unit, int address, int quantity) {
-        return read(unit, new ModbusRequest.ReadInputRegisters(address, quantity),
-                r -> ((ModbusResponse.ReadInputRegisters) r).values());
+        return unit(unit).readInputRegisters(address, quantity);
     }
 
     /**
@@ -379,7 +398,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  line
      */
     public CompletionStage<Void> writeSingleCoil(UnitId unit, int address, boolean on) {
-        return write(unit, new ModbusRequest.WriteSingleCoil(address, on));
+        return unit(unit).writeSingleCoil(address, on);
     }
 
     /**
@@ -398,7 +417,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  line
      */
     public CompletionStage<Void> writeSingleRegister(UnitId unit, int address, int value) {
-        return write(unit, new ModbusRequest.WriteSingleRegister(address, value));
+        return unit(unit).writeSingleRegister(address, value);
     }
 
     /**
@@ -414,7 +433,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  line
      */
     public CompletionStage<Void> writeMultipleCoils(UnitId unit, int address, CoilValues values) {
-        return write(unit, new ModbusRequest.WriteMultipleCoils(address, values));
+        return unit(unit).writeMultipleCoils(address, values);
     }
 
     /**
@@ -435,7 +454,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  line
      */
     public CompletionStage<Void> writeMultipleRegisters(UnitId unit, int address, RegisterValues values) {
-        return write(unit, new ModbusRequest.WriteMultipleRegisters(address, values));
+        return unit(unit).writeMultipleRegisters(address, values);
     }
 
     /**
@@ -458,7 +477,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  line
      */
     public CompletionStage<Void> maskWriteRegister(UnitId unit, int address, int andMask, int orMask) {
-        return write(unit, new ModbusRequest.MaskWriteRegister(address, andMask, orMask));
+        return unit(unit).maskWriteRegister(address, andMask, orMask);
     }
 
     /**
@@ -477,8 +496,7 @@ public final class ModbusClient implements AutoCloseable {
      */
     public CompletionStage<RegisterValues> readWriteMultipleRegisters(UnitId unit, int readAddress, int readQuantity,
             int writeAddress, RegisterValues values) {
-        return read(unit, new ModbusRequest.ReadWriteMultipleRegisters(readAddress, readQuantity, writeAddress,
-                values), r -> ((ModbusResponse.ReadWriteMultipleRegisters) r).values());
+        return unit(unit).readWriteMultipleRegisters(readAddress, readQuantity, writeAddress, values);
     }
 
     /**
@@ -493,8 +511,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<RegisterValues> readFifoQueue(UnitId unit, int address) {
-        return read(unit, new ModbusRequest.ReadFifoQueue(address),
-                r -> ((ModbusResponse.ReadFifoQueue) r).values());
+        return unit(unit).readFifoQueue(address);
     }
 
     /**
@@ -508,8 +525,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<List<RegisterValues>> readFileRecord(UnitId unit, List<FileReference> references) {
-        return read(unit, new ModbusRequest.ReadFileRecord(references),
-                r -> ((ModbusResponse.ReadFileRecord) r).records());
+        return unit(unit).readFileRecord(references);
     }
 
     /**
@@ -525,7 +541,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  line
      */
     public CompletionStage<Void> writeFileRecord(UnitId unit, List<FileRecord> records) {
-        return write(unit, new ModbusRequest.WriteFileRecord(records));
+        return unit(unit).writeFileRecord(records);
     }
 
     /**
@@ -545,8 +561,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<DeviceIdentification> readDeviceIdentification(UnitId unit, int accessCode, int objectId) {
-        return read(unit, new ModbusRequest.ReadDeviceIdentification(accessCode, objectId),
-                r -> ((ModbusResponse.ReadDeviceIdentification) r).identification());
+        return unit(unit).readDeviceIdentification(accessCode, objectId);
     }
 
     /**
@@ -562,8 +577,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<DataBytes> encapsulatedInterface(UnitId unit, int meiType, DataBytes data) {
-        return read(unit, new ModbusRequest.EncapsulatedInterface(meiType, data),
-                r -> ((ModbusResponse.EncapsulatedInterface) r).data());
+        return unit(unit).encapsulatedInterface(meiType, data);
     }
 
     /**
@@ -577,8 +591,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<Integer> readExceptionStatus(UnitId unit) {
-        return read(unit, new ModbusRequest.ReadExceptionStatus(),
-                r -> ((ModbusResponse.ReadExceptionStatus) r).status());
+        return unit(unit).readExceptionStatus();
     }
 
     /**
@@ -600,8 +613,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<DataBytes> diagnostics(UnitId unit, int subFunction, DataBytes data) {
-        return read(unit, new ModbusRequest.Diagnostics(subFunction, data),
-                r -> ((ModbusResponse.Diagnostics) r).data());
+        return unit(unit).diagnostics(subFunction, data);
     }
 
     /**
@@ -615,10 +627,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<CommEventCounter> getCommEventCounter(UnitId unit) {
-        return read(unit, new ModbusRequest.GetCommEventCounter(), r -> {
-            var c = (ModbusResponse.GetCommEventCounter) r;
-            return new CommEventCounter(c.status(), c.eventCount());
-        });
+        return unit(unit).getCommEventCounter();
     }
 
     /**
@@ -632,10 +641,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<CommEventLog> getCommEventLog(UnitId unit) {
-        return read(unit, new ModbusRequest.GetCommEventLog(), r -> {
-            var c = (ModbusResponse.GetCommEventLog) r;
-            return new CommEventLog(c.status(), c.eventCount(), c.messageCount(), c.events());
-        });
+        return unit(unit).getCommEventLog();
     }
 
     /**
@@ -649,7 +655,7 @@ public final class ModbusClient implements AutoCloseable {
      *                                  serial line
      */
     public CompletionStage<DataBytes> reportServerId(UnitId unit) {
-        return read(unit, new ModbusRequest.ReportServerId(), r -> ((ModbusResponse.ReportServerId) r).data());
+        return unit(unit).reportServerId();
     }
 
     /**
@@ -665,29 +671,114 @@ public final class ModbusClient implements AutoCloseable {
      *                                  not a slave address on a serial line
      */
     public CompletionStage<DataBytes> custom(UnitId unit, FunctionCode function, DataBytes data) {
-        return read(unit, new ModbusRequest.Raw(function, data), r -> ((ModbusResponse.Raw) r).data());
+        return unit(unit).custom(function, data);
     }
 
-    private CompletionStage<Void> write(UnitId unit, ModbusRequest request) {
-        return submit(unit, request, r -> null);
+    /**
+     * Gives a view of one unit, with the settings of this client.
+     *
+     * @param unit the unit; on a serial line, the slave address 1 to 247, or {@link UnitId#BROADCAST} to write to all
+     *             slaves
+     * @return the view
+     */
+    public ModbusUnit unit(UnitId unit) {
+        return new ModbusUnit(this, unit, core.limits, null);
     }
 
-    private <T> CompletionStage<T> read(UnitId unit, ModbusRequest request, Function<ModbusResponse, T> map) {
-        if (serial && unit.equals(UnitId.BROADCAST)) {
-            throw new IllegalArgumentException("a broadcast gets no answer: unit 0 is only for writes");
+    /**
+     * Gives a view of one unit with its own settings. On a serial line, one slave can then be slow or have a fault, and
+     * the others keep their settings.
+     *
+     * {@snippet class=JavadocSnippetsTest region=unit-options}
+     *
+     * @param unit    the unit; on a serial line, the slave address 1 to 247, or {@link UnitId#BROADCAST} to write to all
+     *                slaves
+     * @param options the settings of the unit; a setting that is not set comes from this client
+     * @return the view
+     * @throws IllegalArgumentException if this client is for a serial line and a tolerance applies to TCP only:
+     *                                  {@link ClientTolerance#UNIT_ID_MISMATCH} or {@link ClientTolerance#PROTOCOL_ID}
+     */
+    public ModbusUnit unit(UnitId unit, UnitOptions options) {
+        return unit(unit, options, null);
+    }
+
+    ModbusUnit unit(UnitId unit, UnitOptions options, Owner owner) {
+        if (serial && options.tolerances().filter(Builder::tcpOnly).isPresent()) {
+            throw new IllegalArgumentException(Builder.TCP_ONLY);
         }
-        return submit(unit, request, map);
+        return new ModbusUnit(this, unit, options.over(core.limits), owner);
     }
 
-    private <T> CompletionStage<T> submit(UnitId unit, ModbusRequest request, Function<ModbusResponse, T> map) {
-        Objects.requireNonNull(unit, "unit");
-        if (serial && unit.value() > 247) {
-            throw new IllegalArgumentException("serial address 248-255 is reserved: " + unit.value());
+    /**
+     * Waits for an operation and gives its result, or throws its failure. Use it in code that is not asynchronous.
+     *
+     * {@snippet class=JavadocSnippetsTest region=await}
+     *
+     * <p>If the thread is interrupted while it waits, this method cancels the request, keeps the interrupt flag and
+     * throws a {@link CancellationException}. A write that was sent before can still be done. Give the stage of the
+     * operation itself: the cancel of a stage that depends on it, for example from {@code thenApply}, does not reach the
+     * request.
+     *
+     * @param <T>   the type of the result
+     * @param stage the stage of an operation
+     * @return the result
+     * @throws ModbusException if the operation failed: the exception itself, not in another
+     *                               one
+     * @throws CancellationException if the request was cancelled or the thread was interrupted
+     * @throws CompletionException if the stage has another failure, for example from a receiver of the application; the
+     *                               cause is that failure
+     */
+    public static <T> T await(CompletionStage<T> stage) {
+        CompletableFuture<T> future = stage.toCompletableFuture();
+        try {
+            return future.get();
+        } catch (InterruptedException e) {
+            future.cancel(false);
+            Thread.currentThread().interrupt();
+            CancellationException interrupted = new CancellationException("interrupted while it waited");
+            interrupted.initCause(e);
+            throw interrupted;
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            while (cause instanceof CompletionException && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            if (cause instanceof ModbusException failure) {
+                throw failure;
+            }
+            throw new CompletionException(cause);
+        }
+    }
+
+    boolean isSerial() {
+        return serial;
+    }
+
+    UnitStatistics unitStatistics(UnitId unit) {
+        return core.events.statistics(unit);
+    }
+
+    <T> CompletionStage<T> submit(Pending<T> pending) {
+        if (serial && pending.unit.value() > 247) {
+            throw new IllegalArgumentException("serial address 248-255 is reserved: " + pending.unit.value());
         }
         if (!started && !core.isClosed()) {
-            return CompletableFuture.failedFuture(new ModbusConnectionException("connect() did not complete yet"));
+            return CompletableFuture.failedFuture(new ModbusConnectionException("connect() did not complete yet",
+                    Delivery.NOT_SENT));
         }
-        return core.submit(unit, request, map);
+        return core.submit(pending);
+    }
+
+    /** Fails the requests of one user of this client. */
+    void close(Owner owner) {
+        core.close(owner);
+    }
+
+    /**
+     * Completes after {@link #close()}, when nothing uses the channel of the serial line any more.
+     */
+    CompletableFuture<Void> lineEnded() {
+        return link instanceof SerialClientLink line ? line.ended() : CompletableFuture.completedFuture(null);
     }
 
     /**
@@ -700,9 +791,6 @@ public final class ModbusClient implements AutoCloseable {
         core.close();
         link.close();
         core.events.close();
-        if (ownScheduler != null) {
-            ownScheduler.shutdownNow();
-        }
         if (ownCallbacks != null) {
             ownCallbacks.shutdown();
         }
@@ -715,6 +803,8 @@ public final class ModbusClient implements AutoCloseable {
      * {@snippet class=JavadocSnippetsTest region=builder}
      */
     public static final class Builder {
+
+        private static final String TCP_ONLY = "UNIT_ID_MISMATCH and PROTOCOL_ID apply to TCP only";
 
         private String host;
         private int port;
@@ -732,6 +822,13 @@ public final class ModbusClient implements AutoCloseable {
         private int maxInFlight = 1;
         private int maxPending = 64;
         private int readRetries;
+        private Duration responseTimeout;
+        private Duration beforeRequest = Duration.ZERO;
+        private boolean localEcho;
+        private boolean maskWrite;
+        private RegisterWrites registerWrites = RegisterWrites.BOTH;
+        private double jitter = 0.2;
+        private AddressResolver resolver;
         private boolean autoReconnect = true;
         private boolean anomalyReports;
         private final Set<ClientTolerance> tolerances = EnumSet.noneOf(ClientTolerance.class);
@@ -768,7 +865,8 @@ public final class ModbusClient implements AutoCloseable {
          * counts. A read that is sent again gets the full limit for each attempt. Default 3 s.
          *
          * <p>On a serial line, set it above the slowest reply of the devices: a later reply can look like the answer
-         * of the next request.
+         * of the next request. When several units share a line or a gateway, also set
+         * {@link #responseTimeout(Duration)}: the wait behind a slow unit then does not use the time of the others.
          *
          * @param timeout 1 ms to 1 h
          * @return this builder
@@ -776,6 +874,23 @@ public final class ModbusClient implements AutoCloseable {
          */
         public Builder requestTimeout(Duration timeout) {
             this.requestTimeout = duration(timeout, 1);
+            return this;
+        }
+
+        /**
+         * Sets how long a unit has to answer, from the end of the send. The time in the queue does not count.
+         * {@link #requestTimeout(Duration)} still limits the whole request, so each stage completes in time: the limit
+         * that ends first applies. {@link UnitOptions} can give another value for one unit. Default: no such limit.
+         *
+         * <p>On a serial line, set it above the slowest reply of the unit: a later reply can look like the answer of the
+         * next request. A silent unit then holds the line for this time only.
+         *
+         * @param timeout 1 ms to 1 h
+         * @return this builder
+         * @throws IllegalArgumentException if the time is out of range
+         */
+        public Builder responseTimeout(Duration timeout) {
+            this.responseTimeout = duration(timeout, 1);
             return this;
         }
 
@@ -804,8 +919,44 @@ public final class ModbusClient implements AutoCloseable {
         }
 
         /**
-         * Sets if a lost connection or line opens again for the next request. Default on. When it is off, a request
-         * after a loss fails with a {@link ModbusConnectionException}.
+         * Sets the random part of the {@linkplain #reconnectDelay(Duration) reconnect delay}. The client adds between
+         * nothing and this part of the delay, another value each time. So the clients of many devices do not come back at
+         * the same moment after a network failure. Default 0.2.
+         *
+         * @param part 0 for no random part, to 1 for a delay up to two times longer
+         * @return this builder
+         * @throws IllegalArgumentException if the number is out of range
+         */
+        public Builder reconnectJitter(double part) {
+            if (!(part >= 0 && part <= 1)) {
+                throw new IllegalArgumentException("jitter out of range 0-1: " + part);
+            }
+            this.jitter = part;
+            return this;
+        }
+
+        /**
+         * Sets what chooses the address of each TCP connection, or refuses it. Default: the client resolves the host
+         * name itself.
+         *
+         * {@snippet class=JavadocSnippetsTest region=address-resolver}
+         *
+         * @param addresses the resolver
+         * @return this builder
+         * @throws IllegalStateException if the builder is for a serial line
+         */
+        public Builder addressResolver(AddressResolver addresses) {
+            if (channels != null) {
+                throw new IllegalStateException("an address resolver applies to TCP only");
+            }
+            this.resolver = Objects.requireNonNull(addresses, "addresses");
+            return this;
+        }
+
+        /**
+         * Sets if a connection or line that is not open opens for the next request: after a loss, and after a
+         * {@link ModbusClient#connect()} that failed. Default on. When it is off, such a request fails with a
+         * {@link ModbusConnectionException}.
          *
          * @param reconnect {@code false} to open a connection only in {@link ModbusClient#connect()}
          * @return this builder
@@ -869,6 +1020,79 @@ public final class ModbusClient implements AutoCloseable {
         }
 
         /**
+         * Sets the shortest silence on a serial line before a request, whatever the unit. Some slaves and RS-485 adapters
+         * need more than the standard asks for. The client uses the longer one of this time and, for RTU, the
+         * inter-frame delay of the line settings. Default 0: the standard delay only. With {@link SerialLines},
+         * {@link LineOptions} can give another value for one port.
+         *
+         * @param silence 0 to 1 h
+         * @return this builder
+         * @throws IllegalArgumentException if the time is out of range
+         * @throws IllegalStateException    if the builder is for TCP
+         */
+        public Builder silenceBeforeRequest(Duration silence) {
+            requireSerial("silenceBeforeRequest");
+            this.beforeRequest = duration(silence, 0);
+            return this;
+        }
+
+        /**
+         * Says that the serial adapter gives back what the client sends. Some two-wire adapters do. The client then
+         * removes the echo before it reads the answer. Default {@code false}.
+         *
+         * <p>Set it for an adapter with an echo: the confirmation of functions 05, 06 and 22 is equal to the request.
+         * Without this setting, the client takes the echo for the confirmation, and a write to a slave that is absent
+         * looks successful. If you set it for an adapter without an echo, these writes end with a time-out. With
+         * {@link SerialLines}, {@link LineOptions} can give another value for one port.
+         *
+         * @param echo {@code true} if the adapter has an echo
+         * @return this builder
+         * @throws IllegalStateException if the builder is for TCP
+         */
+        public Builder localEcho(boolean echo) {
+            requireSerial("localEcho");
+            this.localEcho = echo;
+            return this;
+        }
+
+        private void requireSerial(String setting) {
+            if (channels == null) {
+                throw new IllegalStateException(setting + " applies to a serial line only");
+            }
+        }
+
+        /**
+         * Permits to write {@linkplain com.monindo.protocol.modbus.points.Point#bit() one bit of a register} with
+         * function 22 (mask write register). Default {@code false}: such a write is refused before it is sent, because
+         * many devices do not have this function. {@link UnitOptions} can give another value for one unit. It has no
+         * effect on {@link ModbusClient#maskWriteRegister maskWriteRegister}, which always sends its request.
+         *
+         * @param permitted {@code true} if the devices have function 22
+         * @return this builder
+         */
+        public Builder maskWrite(boolean permitted) {
+            this.maskWrite = permitted;
+            return this;
+        }
+
+        /**
+         * Sets the functions that the devices have to write holding registers. Default {@link RegisterWrites#BOTH}: a
+         * {@linkplain com.monindo.protocol.modbus.points.Point point} of one register is written with function 06, and
+         * a longer one with function 16. {@link UnitOptions} can give another value for one unit. It has no effect on
+         * {@link ModbusClient#writeSingleRegister writeSingleRegister},
+         * {@link ModbusClient#writeMultipleRegisters writeMultipleRegisters} and
+         * {@link ModbusClient#readWriteMultipleRegisters readWriteMultipleRegisters}, which always send their function.
+         *
+         * @param functions the functions that the devices have
+         * @return this builder
+         * @throws NullPointerException if the argument is {@code null}
+         */
+        public Builder registerWrites(RegisterWrites functions) {
+            this.registerWrites = Objects.requireNonNull(functions, "functions");
+            return this;
+        }
+
+        /**
          * Sets the longest time between two characters of an ASCII frame on a serial line. Default 1 s.
          *
          * @param gap 1 ms to 1 h
@@ -910,13 +1134,16 @@ public final class ModbusClient implements AutoCloseable {
         public Builder tolerate(ClientTolerance... faults) {
             Set<ClientTolerance> chosen = EnumSet.noneOf(ClientTolerance.class);
             Collections.addAll(chosen, faults);
-            if (channels != null && (chosen.contains(ClientTolerance.UNIT_ID_MISMATCH)
-                    || chosen.contains(ClientTolerance.PROTOCOL_ID))) {
-                throw new IllegalStateException("UNIT_ID_MISMATCH and PROTOCOL_ID apply to TCP only");
+            if (channels != null && tcpOnly(chosen)) {
+                throw new IllegalStateException(TCP_ONLY);
             }
             tolerances.clear();
             tolerances.addAll(chosen);
             return this;
+        }
+
+        private static boolean tcpOnly(Set<ClientTolerance> faults) {
+            return faults.contains(ClientTolerance.UNIT_ID_MISMATCH) || faults.contains(ClientTolerance.PROTOCOL_ID);
         }
 
         /**
@@ -962,8 +1189,9 @@ public final class ModbusClient implements AutoCloseable {
         }
 
         /**
-         * Sets the executor that runs the time limits. Default: one daemon thread of the client. The client does not
-         * shut this executor down.
+         * Sets the executor that runs the time limits. Default: one daemon thread that all the clients of the
+         * process share. A task only starts a virtual thread, so it does not hold the executor. The client does not shut
+         * this executor down.
          *
          * @param executor the executor
          * @return this builder
@@ -986,14 +1214,28 @@ public final class ModbusClient implements AutoCloseable {
             return port;
         }
 
-        private static Duration duration(Duration value, long minimumMillis) {
+        /** The settings that {@link LineOptions} can replace. */
+        LineSettings line() {
+            return new LineSettings(frameSilence, asciiGap, turnaround, beforeRequest, localEcho);
+        }
+
+        Builder line(LineSettings line) {
+            this.frameSilence = line.frameSilence();
+            this.asciiGap = line.asciiCharacterTimeout();
+            this.turnaround = line.turnaroundDelay();
+            this.beforeRequest = line.silenceBeforeRequest();
+            this.localEcho = line.localEcho();
+            return this;
+        }
+
+        static Duration duration(Duration value, long minimumMillis) {
             if (value.toMillis() < minimumMillis || value.compareTo(Duration.ofHours(1)) > 0) {
                 throw new IllegalArgumentException("duration out of range: " + value);
             }
             return value;
         }
 
-        private static int range(int value, int min, int max) {
+        static int range(int value, int min, int max) {
             if (value < min || value > max) {
                 throw new IllegalArgumentException("setting out of range " + min + "-" + max + ": " + value);
             }
