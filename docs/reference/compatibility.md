@@ -1,13 +1,13 @@
 # Compatibility
 
-The third-party servers that modbus-java-client was tested against, on 2026-12-25, with
-release 0.2.0.
+The third-party servers that modbus-java-client was tested against, on 2026-12-27, with
+release 0.2.1.
 
 ## Test conditions
 
 - Each third-party library is its official release, without changes. It runs in a container, with a short test
   program that serves four zeroed tables of 10000 items.
-- The client and the containers run on one computer, with Java 25. The network tests use the loopback address.
+- The client and the containers run on one computer, with Java 21. The network tests use the loopback address.
 - The serial tests use a pseudo terminal in the container. Its other end is carried over TCP. The client uses it as
   a serial line at 19200 bit/s.
 - No physical device and no serial hardware were used.

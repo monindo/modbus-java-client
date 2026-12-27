@@ -3,6 +3,15 @@
 The changes in each released version of this library, the most recent first. Each version also has a release page on
 GitHub, with how to get the files and how to verify them.
 
+## 0.2.1 - 2026-12-27
+
+- The code of the library did not change since 0.2.0.
+- The library now brings modbus-common 0.2.1. Its correction is for a server on a shared RTU line, not for a client. Its
+  [release notes](https://github.com/monindo/modbus-java-common/releases/tag/v0.2.1) give the changes.
+- Documentation: the compatibility page now gives the correct Java version of the tests, Java 21.
+- Documentation: the issue form for protocol anomalies takes the anomaly report only. Send a report of `modbus probe` by
+  e-mail: it holds the address and the values of a device.
+
 ## 0.2.0 - 2026-12-25
 
 - Units: `client.unit(…)` returns a `ModbusUnit`. `UnitOptions` sets its response time limit, read retries, tolerances and
