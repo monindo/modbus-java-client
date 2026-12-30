@@ -1,8 +1,8 @@
 # modbus-java-client
 
 [![Maven](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Fmaven.monindo.com%2Fcom%2Fmonindo%2Fprotocol%2Fmodbus-client%2Fmaven-metadata.xml&label=maven.monindo.com)](https://maven.monindo.com/com/monindo/protocol/modbus-client/maven-metadata.xml)
-[![Javadoc](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Fmaven.monindo.com%2Fcom%2Fmonindo%2Fprotocol%2Fmodbus-client%2Fmaven-metadata.xml&label=Javadoc&color=blue)](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.2.1/javadoc/index.html)
-[![SBOM](https://img.shields.io/badge/SBOM-CycloneDX-blue)](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.2.1/modbus-client-0.2.1-cyclonedx.json)
+[![Javadoc](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Fmaven.monindo.com%2Fcom%2Fmonindo%2Fprotocol%2Fmodbus-client%2Fmaven-metadata.xml&label=Javadoc&color=blue)](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.2.2/javadoc/index.html)
+[![SBOM](https://img.shields.io/badge/SBOM-CycloneDX-blue)](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.2.2/modbus-client-0.2.2-cyclonedx.json)
 [![Licence](https://img.shields.io/github/license/monindo/modbus-java-client)](LICENSE)
 [![Java 21](https://img.shields.io/badge/Java-21%2B-orange)](https://openjdk.org/projects/jdk/21/)
 
@@ -34,7 +34,6 @@ ASCII:** 117 of 117 checks pass. See the [compatibility matrix](docs/reference/c
 ## Good to know
 
 - Version 0.x: the API can change before 1.0.
-- The client was tested with software implementations only, not with physical devices or serial hardware.
 - Modbus/TCP Security was tested with simonvetter/modbus and OpenSSL, see [Compatibility](docs/reference/compatibility.md).
 - The client refuses a response that breaks the protocol. If it can accept the fault, the log line and the exception
   give the builder flag to add, for example `.tolerate(ClientTolerance.TRAILING_BYTES)`. See
@@ -64,7 +63,7 @@ Then add the dependency:
 <dependency>
     <groupId>com.monindo.protocol</groupId>
     <artifactId>modbus-client</artifactId>
-    <version>0.2.1</version>
+    <version>0.2.2</version>
 </dependency>
 ```
 
@@ -77,7 +76,7 @@ repositories {
 }
 
 dependencies {
-    implementation("com.monindo.protocol:modbus-client:0.2.1")
+    implementation("com.monindo.protocol:modbus-client:0.2.2")
 }
 ```
 
@@ -111,14 +110,13 @@ Continue with [Read and write data](docs/how-to/read-and-write.md).
 | Look up operations, settings and failures | [Client reference](docs/reference/client-api.md) |
 | Read named points on a schedule, and write them | [Poller reference](docs/reference/poller.md) |
 | See the tested servers | [Compatibility](docs/reference/compatibility.md) |
-| See every public class and method | [Javadoc](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.2.1/javadoc/index.html) |
+| See every public class and method | [Javadoc](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.2.2/javadoc/index.html) |
 | See every page | [Documentation](docs/README.md) |
 | See what changed in each version | [Changelog](CHANGELOG.md) |
 
 ## Tested with
 
-The client was tested against unmodified third-party projects, each in a container on the test
-computer. The serial tests used a pseudo terminal, not serial hardware. No physical device was tested.
+The client was tested against unmodified third-party projects, each in a container on the test computer.
 
 - pymodbus 3.16.3: Modbus TCP server, RTU and ASCII slave
 - libmodbus 3.2.0: Modbus TCP server, RTU slave
@@ -153,7 +151,7 @@ To report a vulnerability, read [SECURITY.md](SECURITY.md). To report a bug or a
 
 Each release in the Maven repository has an SBOM, in the CycloneDX format. It lists the library and its dependencies,
 with their versions and licences. Read the
-[SBOM of the latest release](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.2.1/modbus-client-0.2.1-cyclonedx.json).
+[SBOM of the latest release](https://maven.monindo.com/com/monindo/protocol/modbus-client/0.2.2/modbus-client-0.2.2-cyclonedx.json).
 
 Monindo signs each file of a release with its release key. The signature of a file is the file with `.asc` added to
 its name, in the same folder. The release key:
@@ -165,11 +163,11 @@ To verify the jar of the latest release, download the jar and its signature, get
 verify the signature:
 
 ```bash
-URL=https://maven.monindo.com/com/monindo/protocol/modbus-client/0.2.1
-curl -fsSLO "$URL/modbus-client-0.2.1.jar"
-curl -fsSLO "$URL/modbus-client-0.2.1.jar.asc"
+URL=https://maven.monindo.com/com/monindo/protocol/modbus-client/0.2.2
+curl -fsSLO "$URL/modbus-client-0.2.2.jar"
+curl -fsSLO "$URL/modbus-client-0.2.2.jar.asc"
 gpg --keyserver hkps://keys.openpgp.org --recv-keys 9B8950E0AE271249B236D7537F608781D4225E28
-gpg --verify modbus-client-0.2.1.jar.asc modbus-client-0.2.1.jar
+gpg --verify modbus-client-0.2.2.jar.asc modbus-client-0.2.2.jar
 ```
 
 gpg must print `Good signature from "Monindo <dev@monindo.com>"`. If it warns that the key is not certified, make

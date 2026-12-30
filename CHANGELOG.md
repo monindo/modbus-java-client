@@ -3,6 +3,13 @@
 The changes in each released version of this library, the most recent first. Each version also has a release page on
 GitHub, with how to get the files and how to verify them.
 
+## 0.2.2 - 2026-12-30
+
+- The code of the library did not change since 0.2.1.
+- Security: with RTU or ASCII frames over TCP, a peer that does not stop sending can no longer hold the client.
+- The library now brings modbus-common 0.2.2. Its
+  [release notes](https://github.com/monindo/modbus-java-common/releases/tag/v0.2.2) give the changes.
+
 ## 0.2.1 - 2026-12-27
 
 - The code of the library did not change since 0.2.0.
